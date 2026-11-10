@@ -1,0 +1,1 @@
+* Fixed: Polymarket US cash is the amount available to withdraw, so an account that has been emptied no longer keeps reporting its old balance.

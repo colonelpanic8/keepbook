@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.2 - 2026-11-10
+
+### Fixed
+
+- Polymarket US cash is the amount available to withdraw, so an account that
+  has been emptied no longer keeps reporting its old balance.
+
 ## 0.21.1 - 2026-11-05
 
 ### Fixed
