@@ -244,9 +244,14 @@ impl PolymarketUsSynchronizer {
             .map(|balance| {
                 let currency = balance.currency.trim().to_uppercase();
                 let margin = short_margin.remove(&currency).unwrap_or_default();
+                // availableToWithdraw already excludes short margin; currentBalance can lag
+                // settlements and withdrawals.
+                let cash = balance
+                    .available_to_withdraw
+                    .unwrap_or(balance.current_balance - margin);
                 SyncedAssetBalance::new(AssetBalance::new(
                     Asset::currency(&balance.currency),
-                    (balance.current_balance - margin).normalize().to_string(),
+                    cash.normalize().to_string(),
                 ))
             })
             .collect();
@@ -313,19 +318,30 @@ fn parse_decimal(value: &str) -> Result<Decimal> {
 fn deserialize_json_decimal<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Decimal, D::Error> {
-    let raw = match serde_json::Value::deserialize(deserializer)? {
+    json_value_to_decimal(serde_json::Value::deserialize(deserializer)?)
+}
+
+fn deserialize_optional_json_decimal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Decimal>, D::Error> {
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        value => json_value_to_decimal(value).map(Some),
+    }
+}
+
+fn json_value_to_decimal<E: serde::de::Error>(
+    value: serde_json::Value,
+) -> std::result::Result<Decimal, E> {
+    let raw = match value {
         serde_json::Value::Number(number) => number.to_string(),
         serde_json::Value::String(string) => string,
-        other => {
-            return Err(serde::de::Error::custom(format!(
-                "expected decimal, got {other}"
-            )))
-        }
+        other => return Err(E::custom(format!("expected decimal, got {other}"))),
     };
     let raw = raw.trim();
     Decimal::from_str(raw)
         .or_else(|_| Decimal::from_scientific(raw))
-        .map_err(serde::de::Error::custom)
+        .map_err(E::custom)
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,6 +349,8 @@ fn deserialize_json_decimal<'de, D: serde::Deserializer<'de>>(
 struct PolymarketBalance {
     #[serde(deserialize_with = "deserialize_json_decimal")]
     current_balance: Decimal,
+    #[serde(default, deserialize_with = "deserialize_optional_json_decimal")]
+    available_to_withdraw: Option<Decimal>,
     currency: String,
 }
 

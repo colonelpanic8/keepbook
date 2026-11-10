@@ -179,6 +179,50 @@ async fn sync_values_cash_and_open_positions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn sync_uses_available_to_withdraw_for_cash() -> Result<()> {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/account/balances"))
+        .and(ValidSignature)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "balances": [{
+                "currentBalance": 48165.8543,
+                "availableToWithdraw": 0,
+                "displayedCash": 0.0043,
+                "currency": "USD"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/portfolio/positions"))
+        .and(ValidSignature)
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"positions": {}, "eof": true})),
+        )
+        .mount(&server)
+        .await;
+
+    let storage = MemoryStorage::new();
+    let mut connection = test_connection();
+    let result = test_synchronizer(&server)
+        .sync(&mut connection, &storage)
+        .await?;
+
+    let balances: Vec<_> = result.balances[0]
+        .1
+        .balances()
+        .iter()
+        .map(|b| b.asset_balance.amount.clone())
+        .collect();
+    assert_eq!(balances, vec!["0".to_string()]);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_positions_follows_cursor_until_eof() -> Result<()> {
     let server = MockServer::start().await;
 
