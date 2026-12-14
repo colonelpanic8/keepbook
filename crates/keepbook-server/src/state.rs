@@ -143,6 +143,10 @@ impl Storage for AccountConfigOverrideStorage {
         self.inner.get_balance_snapshots(account_id).await
     }
 
+    async fn balance_snapshots_shared(&self, account_id: &Id) -> Result<Arc<Vec<BalanceSnapshot>>> {
+        self.inner.balance_snapshots_shared(account_id).await
+    }
+
     async fn append_balance_snapshot(
         &self,
         account_id: &Id,
@@ -175,6 +179,10 @@ impl Storage for AccountConfigOverrideStorage {
 
     async fn get_transactions(&self, account_id: &Id) -> Result<Vec<Transaction>> {
         self.inner.get_transactions(account_id).await
+    }
+
+    async fn transactions_shared(&self, account_id: &Id) -> Result<Arc<Vec<Transaction>>> {
+        self.inner.transactions_shared(account_id).await
     }
 
     async fn get_transactions_raw(&self, account_id: &Id) -> Result<Vec<Transaction>> {

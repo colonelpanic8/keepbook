@@ -984,10 +984,13 @@ pub async fn portfolio_stacked_history_with_store(
     let service = PortfolioService::new(storage_arc.clone(), market_data);
     let account_ids = Vec::new();
     let valuation_history = service.load_valuation_history(&account_ids).await?;
-    let cost_basis_backfill =
-        collect_history_cost_basis_backfill(storage_arc.as_ref(), &account_ids).await?;
     let (capital_gains_tax_rate, include_latent_tax_adjustment) =
         resolve_capital_gains_tax_rate(config, None)?;
+    let cost_basis_backfill = if capital_gains_tax_rate.is_some() {
+        collect_history_cost_basis_backfill(storage_arc.as_ref(), &account_ids).await?
+    } else {
+        HashMap::new()
+    };
 
     let mut series_by_key = HashMap::<String, StackedHistorySeries>::new();
     let mut series_order = Vec::<String>::new();
@@ -1204,12 +1207,6 @@ async fn portfolio_history_scoped(
         config,
     ));
 
-    let cost_basis_backfill =
-        collect_history_cost_basis_backfill(storage_arc.as_ref(), &account_ids).await?;
-
-    // Create portfolio service
-    let service = PortfolioService::new(storage_arc, market_data);
-    let valuation_history = service.load_valuation_history(&account_ids).await?;
     let capital_gains_tax_rate = match value_mode {
         HistoryValueMode::LatentCapitalGainsTax => {
             let rate = config
@@ -1224,6 +1221,16 @@ async fn portfolio_history_scoped(
         }
         HistoryValueMode::Portfolio { .. } => resolve_capital_gains_tax_rate(config, None)?.0,
     };
+
+    let cost_basis_backfill = if capital_gains_tax_rate.is_some() {
+        collect_history_cost_basis_backfill(storage_arc.as_ref(), &account_ids).await?
+    } else {
+        HashMap::new()
+    };
+
+    // Create portfolio service
+    let service = PortfolioService::new(storage_arc, market_data);
+    let valuation_history = service.load_valuation_history(&account_ids).await?;
 
     // Calculate portfolio value at each change point
     let target_currency = currency
@@ -1389,13 +1396,16 @@ pub async fn portfolio_recent_history_with_store(
         config,
     ));
     let account_ids = Vec::new();
-    let cost_basis_backfill =
-        collect_history_cost_basis_backfill(storage_arc.as_ref(), &account_ids).await?;
+    let (capital_gains_tax_rate, include_latent_tax_adjustment) =
+        resolve_capital_gains_tax_rate(config, None)?;
+    let cost_basis_backfill = if capital_gains_tax_rate.is_some() {
+        collect_history_cost_basis_backfill(storage_arc.as_ref(), &account_ids).await?
+    } else {
+        HashMap::new()
+    };
     let service = PortfolioService::new(storage_arc, market_data);
     let valuation_history = service.load_valuation_history(&account_ids).await?;
     let target_currency = currency.unwrap_or_else(|| config.reporting_currency.clone());
-    let (capital_gains_tax_rate, include_latent_tax_adjustment) =
-        resolve_capital_gains_tax_rate(config, None)?;
 
     let mut history_points = Vec::with_capacity(sample_dates.len());
     let mut previous_total_value: Option<Decimal> = None;

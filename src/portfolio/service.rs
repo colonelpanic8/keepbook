@@ -556,12 +556,12 @@ impl PortfolioService {
                 continue;
             }
 
-            let mut snapshots = self.storage.get_balance_snapshots(&account.id).await?;
-            snapshots.sort_by_key(|snapshot| snapshot.timestamp);
-            let parsed_snapshots = snapshots
+            let snapshots = self.storage.balance_snapshots_shared(&account.id).await?;
+            let mut parsed_snapshots: Vec<ParsedSnapshot> = snapshots
                 .iter()
                 .map(ParsedSnapshot::from_snapshot)
                 .collect();
+            parsed_snapshots.sort_by_key(|snapshot| snapshot.timestamp);
 
             histories.push(AccountHistory {
                 account_id: account.id.clone(),

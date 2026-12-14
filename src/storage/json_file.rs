@@ -58,9 +58,9 @@ struct JsonFileStorageCache {
     connections: HashMap<Id, CachedRead<Option<Connection>>>,
     accounts: HashMap<Id, CachedRead<Option<Account>>>,
     account_configs: HashMap<Id, CachedRead<Option<AccountConfig>>>,
-    balance_snapshots: HashMap<Id, CachedRead<Vec<BalanceSnapshot>>>,
+    balance_snapshots: HashMap<Id, CachedRead<Arc<Vec<BalanceSnapshot>>>>,
     transactions: HashMap<Id, CachedRead<Vec<Transaction>>>,
-    deduped_transactions: HashMap<Id, CachedRead<Vec<Transaction>>>,
+    deduped_transactions: HashMap<Id, CachedRead<Arc<Vec<Transaction>>>>,
     transaction_annotations: HashMap<Id, CachedRead<Vec<TransactionAnnotationPatch>>>,
     proposed_transaction_edits: Option<CachedRead<Vec<ProposedTransactionEdit>>>,
     recurring_transaction_reviews: Option<CachedRead<Vec<RecurringTransactionReview>>>,
@@ -1071,18 +1071,26 @@ impl Storage for JsonFileStorage {
     }
 
     async fn get_balance_snapshots(&self, account_id: &Id) -> Result<Vec<BalanceSnapshot>> {
+        Ok(self
+            .balance_snapshots_shared(account_id)
+            .await?
+            .as_ref()
+            .clone())
+    }
+
+    async fn balance_snapshots_shared(&self, account_id: &Id) -> Result<Arc<Vec<BalanceSnapshot>>> {
         let path = self.balances_file(account_id)?;
         let key = Self::fs_cache_key(&path).await?;
         {
             let cache = self.cache.lock().expect("storage cache poisoned");
             if let Some(cached) = cache.balance_snapshots.get(account_id) {
                 if cached.key == key {
-                    return Ok(cached.value.clone());
+                    return Ok(Arc::clone(&cached.value));
                 }
             }
         }
 
-        let snapshots = self.read_jsonl(&path).await?;
+        let snapshots = Arc::new(self.read_jsonl(&path).await?);
         self.cache
             .lock()
             .expect("storage cache poisoned")
@@ -1091,7 +1099,7 @@ impl Storage for JsonFileStorage {
                 account_id.clone(),
                 CachedRead {
                     key,
-                    value: snapshots.clone(),
+                    value: Arc::clone(&snapshots),
                 },
             );
         Ok(snapshots)
@@ -1109,13 +1117,17 @@ impl Storage for JsonFileStorage {
     }
 
     async fn get_transactions(&self, account_id: &Id) -> Result<Vec<Transaction>> {
+        Ok(self.transactions_shared(account_id).await?.as_ref().clone())
+    }
+
+    async fn transactions_shared(&self, account_id: &Id) -> Result<Arc<Vec<Transaction>>> {
         let path = self.transactions_file(account_id)?;
         let key = Self::fs_cache_key(&path).await?;
         {
             let cache = self.cache.lock().expect("storage cache poisoned");
             if let Some(cached) = cache.deduped_transactions.get(account_id) {
                 if cached.key == key {
-                    return Ok(cached.value.clone());
+                    return Ok(Arc::clone(&cached.value));
                 }
             }
         }
@@ -1123,7 +1135,7 @@ impl Storage for JsonFileStorage {
         let txns = self
             .get_transactions_raw_with_key(account_id, &path, key.clone())
             .await?;
-        let deduped = dedupe_transactions_last_write_wins(txns);
+        let deduped = Arc::new(dedupe_transactions_last_write_wins(txns));
         self.cache
             .lock()
             .expect("storage cache poisoned")
@@ -1132,7 +1144,7 @@ impl Storage for JsonFileStorage {
                 account_id.clone(),
                 CachedRead {
                     key,
-                    value: deduped.clone(),
+                    value: Arc::clone(&deduped),
                 },
             );
         Ok(deduped)
@@ -1299,8 +1311,8 @@ impl Storage for JsonFileStorage {
         &self,
         account_id: &Id,
     ) -> Result<Option<BalanceSnapshot>> {
-        let snapshots = self.get_balance_snapshots(account_id).await?;
-        Ok(snapshots.into_iter().max_by_key(|s| s.timestamp))
+        let snapshots = self.balance_snapshots_shared(account_id).await?;
+        Ok(snapshots.iter().max_by_key(|s| s.timestamp).cloned())
     }
 
     async fn get_latest_balances_for_connection(

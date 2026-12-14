@@ -18,8 +18,8 @@ struct ReadThroughCache {
     accounts: Option<Vec<Account>>,
     connections: Option<Vec<Connection>>,
     account_configs: HashMap<Id, Option<AccountConfig>>,
-    balance_snapshots: HashMap<Id, Vec<BalanceSnapshot>>,
-    transactions: HashMap<Id, Vec<Transaction>>,
+    balance_snapshots: HashMap<Id, Arc<Vec<BalanceSnapshot>>>,
+    transactions: HashMap<Id, Arc<Vec<Transaction>>>,
 }
 
 /// Reads accounts, connections, configs, balances, and transactions at most
@@ -134,14 +134,22 @@ impl Storage for ReadThroughStorage {
     }
 
     async fn get_balance_snapshots(&self, account_id: &Id) -> Result<Vec<BalanceSnapshot>> {
+        Ok(self
+            .balance_snapshots_shared(account_id)
+            .await?
+            .as_ref()
+            .clone())
+    }
+
+    async fn balance_snapshots_shared(&self, account_id: &Id) -> Result<Arc<Vec<BalanceSnapshot>>> {
         if let Some(snapshots) = self.cache().balance_snapshots.get(account_id) {
-            return Ok(snapshots.clone());
+            return Ok(Arc::clone(snapshots));
         }
 
-        let snapshots = self.inner.get_balance_snapshots(account_id).await?;
+        let snapshots = self.inner.balance_snapshots_shared(account_id).await?;
         self.cache()
             .balance_snapshots
-            .insert(account_id.clone(), snapshots.clone());
+            .insert(account_id.clone(), Arc::clone(&snapshots));
         Ok(snapshots)
     }
 
@@ -161,7 +169,8 @@ impl Storage for ReadThroughStorage {
         &self,
         account_id: &Id,
     ) -> Result<Option<BalanceSnapshot>> {
-        self.inner.get_latest_balance_snapshot(account_id).await
+        let snapshots = self.balance_snapshots_shared(account_id).await?;
+        Ok(snapshots.iter().max_by_key(|s| s.timestamp).cloned())
     }
 
     async fn get_latest_balances(&self) -> Result<Vec<(Id, BalanceSnapshot)>> {
@@ -178,14 +187,18 @@ impl Storage for ReadThroughStorage {
     }
 
     async fn get_transactions(&self, account_id: &Id) -> Result<Vec<Transaction>> {
+        Ok(self.transactions_shared(account_id).await?.as_ref().clone())
+    }
+
+    async fn transactions_shared(&self, account_id: &Id) -> Result<Arc<Vec<Transaction>>> {
         if let Some(transactions) = self.cache().transactions.get(account_id) {
-            return Ok(transactions.clone());
+            return Ok(Arc::clone(transactions));
         }
 
-        let transactions = self.inner.get_transactions(account_id).await?;
+        let transactions = self.inner.transactions_shared(account_id).await?;
         self.cache()
             .transactions
-            .insert(account_id.clone(), transactions.clone());
+            .insert(account_id.clone(), Arc::clone(&transactions));
         Ok(transactions)
     }
 

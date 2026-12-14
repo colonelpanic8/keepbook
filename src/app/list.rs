@@ -447,7 +447,7 @@ pub async fn list_transactions(
             .map(|c| c.config.synchronizer.as_str())
             .unwrap_or_default();
 
-        let transactions = storage.get_transactions(&account.id).await?;
+        let transactions = storage.transactions_shared(&account.id).await?;
         let patches = storage
             .get_transaction_annotation_patches(&account.id)
             .await?;
@@ -462,7 +462,7 @@ pub async fn list_transactions(
             patch.apply_to(ann);
         }
 
-        for tx in transactions {
+        for tx in transactions.iter() {
             let ann = annotations_by_tx.get(&tx.id);
             let tx_date = ann
                 .and_then(|annotation| annotation.effective_date)

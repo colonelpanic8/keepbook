@@ -431,8 +431,8 @@ pub async fn collect_change_points(
 
     // Collect balance change points from all accounts
     for account in selected_accounts(storage, options).await? {
-        let snapshots = storage.get_balance_snapshots(&account.id).await?;
-        for snapshot in snapshots {
+        let snapshots = storage.balance_snapshots_shared(&account.id).await?;
+        for snapshot in snapshots.iter() {
             if snapshot.balances.is_empty() {
                 continue;
             }
@@ -495,7 +495,7 @@ pub async fn earliest_change_point(
     let mut seen_assets: HashSet<Asset> = HashSet::new();
 
     for account in selected_accounts(storage, options).await? {
-        for snapshot in storage.get_balance_snapshots(&account.id).await? {
+        for snapshot in storage.balance_snapshots_shared(&account.id).await?.iter() {
             if options.include_prices {
                 for balance in &snapshot.balances {
                     if !seen_assets.contains(&balance.asset) {

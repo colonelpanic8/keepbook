@@ -17,6 +17,7 @@ use crate::models::{
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Storage trait for persisting financial data.
 #[async_trait::async_trait]
@@ -41,6 +42,10 @@ pub trait Storage: Send + Sync {
 
     // Balance Snapshots
     async fn get_balance_snapshots(&self, account_id: &Id) -> Result<Vec<BalanceSnapshot>>;
+    /// A shared view of the same snapshots, for callers that only read them.
+    async fn balance_snapshots_shared(&self, account_id: &Id) -> Result<Arc<Vec<BalanceSnapshot>>> {
+        Ok(Arc::new(self.get_balance_snapshots(account_id).await?))
+    }
     async fn append_balance_snapshot(
         &self,
         account_id: &Id,
@@ -62,6 +67,10 @@ pub trait Storage: Send + Sync {
 
     // Transactions
     async fn get_transactions(&self, account_id: &Id) -> Result<Vec<Transaction>>;
+    /// A shared view of the same deduplicated transactions, for read-only callers.
+    async fn transactions_shared(&self, account_id: &Id) -> Result<Arc<Vec<Transaction>>> {
+        Ok(Arc::new(self.get_transactions(account_id).await?))
+    }
     /// Get the raw append-only transaction history (may include duplicates / multiple versions).
     ///
     /// Most callers should prefer `get_transactions` which returns a last-write-wins view.

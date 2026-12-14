@@ -383,7 +383,7 @@ async fn apply_transaction_rules_with_auto_commit(
         let Some(account) = accounts_by_id.get(&account_id) else {
             continue;
         };
-        let transactions = storage.get_transactions(&account_id).await?;
+        let transactions = storage.transactions_shared(&account_id).await?;
         let annotations = materialize_annotations(
             storage
                 .get_transaction_annotation_patches(&account_id)
@@ -392,7 +392,7 @@ async fn apply_transaction_rules_with_auto_commit(
         let mut seen_transaction_ids = HashSet::new();
         let mut patches = Vec::new();
 
-        for tx in transactions {
+        for tx in transactions.iter() {
             if !seen_transaction_ids.insert(tx.id.clone()) {
                 continue;
             }
@@ -495,7 +495,7 @@ async fn apply_transaction_rules_with_auto_commit(
                 "previous_subtags": existing_subtags,
             }));
             patches.push(TransactionAnnotationPatch {
-                transaction_id: tx.id,
+                transaction_id: tx.id.clone(),
                 timestamp,
                 description: description_update.map(Some),
                 note: None,

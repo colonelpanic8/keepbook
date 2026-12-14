@@ -723,7 +723,7 @@ pub async fn spending_report_with_store(
             .map(|c| c.config.synchronizer.as_str())
             .unwrap_or_default();
 
-        let transactions = storage.get_transactions(account_id).await?;
+        let transactions = storage.transactions_shared(account_id).await?;
         let patches = storage
             .get_transaction_annotation_patches(account_id)
             .await?;
@@ -738,7 +738,7 @@ pub async fn spending_report_with_store(
             patch.apply_to(ann);
         }
 
-        for tx in transactions {
+        for tx in transactions.iter() {
             if !include_status(tx.status, status_filter) {
                 continue;
             }
@@ -809,8 +809,8 @@ pub async fn spending_report_with_store(
                 account_id: account_id.clone(),
                 local_date,
                 asset,
-                amount: tx.amount,
-                raw_description: tx.description,
+                amount: tx.amount.clone(),
+                raw_description: tx.description.clone(),
                 provider_hierarchy,
                 annotation,
             });
