@@ -286,3 +286,54 @@ async fn recompact_all_jsonl_resorts_market_data_files() -> Result<()> {
     let _ = fs::remove_dir_all(&base_path).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn all_prices_shared_reuses_cached_arc_and_invalidates_on_write() -> Result<()> {
+    let base_path = std::env::temp_dir().join(format!("keepbook-md-{}", Uuid::new_v4()));
+    fs::create_dir_all(&base_path).await?;
+    let store = JsonlMarketDataStore::new(&base_path);
+    let asset_id = AssetId::from_asset(&Asset::equity("AAPL"));
+
+    store
+        .put_prices(&[
+            make_price(
+                "2023-12-29",
+                Utc.with_ymd_and_hms(2023, 12, 29, 21, 0, 0).unwrap(),
+                "192.53",
+            ),
+            make_price(
+                "2024-01-02",
+                Utc.with_ymd_and_hms(2024, 1, 2, 21, 0, 0).unwrap(),
+                "185.64",
+            ),
+        ])
+        .await?;
+
+    let first = store.all_prices_shared(&asset_id).await?;
+    let second = store.all_prices_shared(&asset_id).await?;
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.len(), 2);
+    assert_eq!(
+        first[0].as_of_date,
+        NaiveDate::from_ymd_opt(2023, 12, 29).unwrap()
+    );
+    assert_eq!(
+        first[1].as_of_date,
+        NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
+    );
+
+    store
+        .put_prices(&[make_price(
+            "2024-01-03",
+            Utc.with_ymd_and_hms(2024, 1, 3, 21, 0, 0).unwrap(),
+            "184.25",
+        )])
+        .await?;
+
+    let third = store.all_prices_shared(&asset_id).await?;
+    assert!(!Arc::ptr_eq(&first, &third));
+    assert_eq!(third.len(), 3);
+
+    let _ = fs::remove_dir_all(&base_path).await;
+    Ok(())
+}

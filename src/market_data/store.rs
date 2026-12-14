@@ -27,6 +27,12 @@ pub trait MarketDataStore: Send + Sync {
         Ok(Arc::new(self.get_all_prices(asset_id).await?))
     }
 
+    /// Whether [`Self::get_all_prices`] and [`Self::all_prices_shared`] return
+    /// prices sorted ascending by `(as_of_date, timestamp)`.
+    fn prices_sorted_by_date(&self) -> bool {
+        false
+    }
+
     async fn put_prices(&self, prices: &[PricePoint]) -> Result<()>;
 
     async fn get_fx_rate(
@@ -43,6 +49,12 @@ pub trait MarketDataStore: Send + Sync {
     /// A shared view of the same history. See [`Self::all_prices_shared`].
     async fn all_fx_rates_shared(&self, base: &str, quote: &str) -> Result<Arc<Vec<FxRatePoint>>> {
         Ok(Arc::new(self.get_all_fx_rates(base, quote).await?))
+    }
+
+    /// Whether [`Self::get_all_fx_rates`] and [`Self::all_fx_rates_shared`] return
+    /// FX rates sorted ascending by `(as_of_date, timestamp)`.
+    fn fx_rates_sorted_by_date(&self) -> bool {
+        false
     }
 
     async fn put_fx_rates(&self, rates: &[FxRatePoint]) -> Result<()>;
@@ -69,6 +81,10 @@ impl MarketDataStore for NullMarketDataStore {
         Ok(Vec::new())
     }
 
+    fn prices_sorted_by_date(&self) -> bool {
+        true
+    }
+
     async fn put_prices(&self, _prices: &[PricePoint]) -> Result<()> {
         Ok(())
     }
@@ -85,6 +101,10 @@ impl MarketDataStore for NullMarketDataStore {
 
     async fn get_all_fx_rates(&self, _base: &str, _quote: &str) -> Result<Vec<FxRatePoint>> {
         Ok(Vec::new())
+    }
+
+    fn fx_rates_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_fx_rates(&self, _rates: &[FxRatePoint]) -> Result<()> {
@@ -127,11 +147,17 @@ impl MarketDataStore for MemoryMarketDataStore {
 
     async fn get_all_prices(&self, asset_id: &AssetId) -> Result<Vec<PricePoint>> {
         let prices = self.prices.lock().await;
-        Ok(prices
+        let mut items: Vec<PricePoint> = prices
             .iter()
             .filter(|((id, _, _), _)| id == asset_id)
             .map(|(_, p)| p.clone())
-            .collect())
+            .collect();
+        sort_prices(&mut items);
+        Ok(items)
+    }
+
+    fn prices_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_prices(&self, prices: &[PricePoint]) -> Result<()> {
@@ -168,11 +194,17 @@ impl MarketDataStore for MemoryMarketDataStore {
         let fx_rates = self.fx_rates.lock().await;
         let base = base.trim().to_uppercase();
         let quote = quote.trim().to_uppercase();
-        Ok(fx_rates
+        let mut items: Vec<FxRatePoint> = fx_rates
             .iter()
             .filter(|((b, q, _, _), _)| b == &base && q == &quote)
             .map(|(_, r)| r.clone())
-            .collect())
+            .collect();
+        sort_fx_rates(&mut items);
+        Ok(items)
+    }
+
+    fn fx_rates_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_fx_rates(&self, rates: &[FxRatePoint]) -> Result<()> {
@@ -212,4 +244,48 @@ impl MarketDataStore for MemoryMarketDataStore {
         assets.insert(entry.id.clone(), entry.clone());
         Ok(())
     }
+}
+
+fn price_kind_rank(kind: PriceKind) -> u8 {
+    match kind {
+        PriceKind::Close => 0,
+        PriceKind::AdjClose => 1,
+        PriceKind::Quote => 2,
+    }
+}
+
+fn fx_kind_rank(kind: FxRateKind) -> u8 {
+    match kind {
+        FxRateKind::Close => 0,
+    }
+}
+
+pub(crate) fn compare_prices(a: &PricePoint, b: &PricePoint) -> std::cmp::Ordering {
+    a.as_of_date
+        .cmp(&b.as_of_date)
+        .then_with(|| a.timestamp.cmp(&b.timestamp))
+        .then_with(|| price_kind_rank(a.kind).cmp(&price_kind_rank(b.kind)))
+        .then_with(|| a.quote_currency.cmp(&b.quote_currency))
+        .then_with(|| a.source.cmp(&b.source))
+        .then_with(|| a.price.cmp(&b.price))
+        .then_with(|| a.asset_id.as_str().cmp(b.asset_id.as_str()))
+}
+
+pub(crate) fn sort_prices(items: &mut [PricePoint]) {
+    items.sort_by(compare_prices);
+}
+
+pub(crate) fn compare_fx_rates(a: &FxRatePoint, b: &FxRatePoint) -> std::cmp::Ordering {
+    a.as_of_date
+        .cmp(&b.as_of_date)
+        .then_with(|| a.timestamp.cmp(&b.timestamp))
+        .then_with(|| fx_kind_rank(a.kind).cmp(&fx_kind_rank(b.kind)))
+        .then_with(|| a.base.cmp(&b.base))
+        .then_with(|| a.quote.cmp(&b.quote))
+        .then_with(|| a.source.cmp(&b.source))
+        .then_with(|| a.rate.cmp(&b.rate))
+}
+
+pub(crate) fn sort_fx_rates(items: &mut [FxRatePoint]) {
+    items.sort_by(compare_fx_rates);
 }

@@ -521,3 +521,129 @@ async fn a_cutoff_does_not_hide_a_later_recorded_close_behind_an_older_reading()
     );
     Ok(())
 }
+
+#[test]
+fn sorted_price_selectors_match_linear_scan_across_edge_cases() {
+    let asset = Asset::equity("AAPL");
+    let asset_id = AssetId::from_asset(&asset);
+    let d = |day| NaiveDate::from_ymd_opt(2026, 2, day).unwrap();
+    let ts = |day, hour| Utc.with_ymd_and_hms(2026, 2, day, hour, 0, 0).unwrap();
+
+    let mut prices = vec![
+        make_close(&asset_id, d(1), ts(1, 21), "100"),
+        make_quote(&asset_id, d(2), ts(2, 9), "101"),
+        make_close(&asset_id, d(2), ts(2, 9), "102"), // timestamp tie on same day
+        make_close(&asset_id, d(2), ts(2, 21), "103"),
+        make_close(&asset_id, d(4), ts(5, 10), "104"), // backfilled next day
+        make_quote(&asset_id, d(4), ts(4, 15), "105"),
+        make_close(&asset_id, d(7), ts(7, 21), "107"),
+    ];
+    crate::market_data::store::sort_prices(&mut prices);
+
+    let dates = [d(1), d(2), d(3), d(4), d(5), d(7), d(8)];
+    let cutoffs = [
+        None,
+        Some(ts(1, 10)),
+        Some(ts(2, 8)),
+        Some(ts(2, 9)),
+        Some(ts(2, 12)),
+        Some(ts(2, 22)),
+        Some(ts(4, 14)),
+        Some(ts(4, 16)),
+        Some(ts(6, 12)),
+    ];
+
+    let price_key =
+        |p: Option<PricePoint>| p.map(|p| (p.as_of_date, p.timestamp, p.price, p.kind, p.source));
+
+    for &date in &dates {
+        assert_eq!(
+            price_key(select_latest_price_on_date(&prices, date, true)),
+            price_key(select_latest_price_on_date(&prices, date, false)),
+            "on_date mismatch for {date}"
+        );
+        assert_eq!(
+            price_key(select_earliest_price_on_or_after(&prices, date, true)),
+            price_key(select_earliest_price_on_or_after(&prices, date, false)),
+            "earliest_on_or_after mismatch for {date}"
+        );
+        for &cutoff in &cutoffs {
+            assert_eq!(
+                price_key(select_latest_price_on_or_before(
+                    &prices, date, cutoff, true
+                )),
+                price_key(select_latest_price_on_or_before(
+                    &prices, date, cutoff, false
+                )),
+                "on_or_before mismatch for {date} cutoff={cutoff:?}"
+            );
+            for &start in &dates {
+                assert_eq!(
+                    price_key(select_latest_price_in_range(
+                        &prices, start, date, cutoff, true
+                    )),
+                    price_key(select_latest_price_in_range(
+                        &prices, start, date, cutoff, false
+                    )),
+                    "in_range mismatch for {start}..={date} cutoff={cutoff:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sorted_fx_selectors_match_linear_scan_across_edge_cases() {
+    let d = |day| NaiveDate::from_ymd_opt(2026, 2, day).unwrap();
+    let ts = |day, hour| Utc.with_ymd_and_hms(2026, 2, day, hour, 0, 0).unwrap();
+
+    let mut rates = vec![
+        make_fx_close("USD", "EUR", d(1), ts(1, 18), "0.90"),
+        make_fx_close("USD", "EUR", d(2), ts(2, 9), "0.91"),
+        make_fx_close("USD", "EUR", d(2), ts(2, 9), "0.915"), // tie
+        make_fx_close("USD", "EUR", d(2), ts(2, 20), "0.92"),
+        make_fx_close("USD", "EUR", d(5), ts(6, 12), "0.95"),
+    ];
+    crate::market_data::store::sort_fx_rates(&mut rates);
+
+    let dates = [d(1), d(2), d(3), d(5), d(6)];
+    let cutoffs = [
+        None,
+        Some(ts(2, 8)),
+        Some(ts(2, 9)),
+        Some(ts(2, 12)),
+        Some(ts(5, 10)),
+    ];
+    let fx_key =
+        |r: Option<FxRatePoint>| r.map(|r| (r.as_of_date, r.timestamp, r.rate, r.kind, r.source));
+
+    for &date in &dates {
+        assert_eq!(
+            fx_key(select_earliest_fx_rate_on_or_after(&rates, date, true)),
+            fx_key(select_earliest_fx_rate_on_or_after(&rates, date, false)),
+            "earliest fx mismatch for {date}"
+        );
+        for &cutoff in &cutoffs {
+            assert_eq!(
+                fx_key(select_latest_fx_rate_on_or_before(
+                    &rates, date, cutoff, true
+                )),
+                fx_key(select_latest_fx_rate_on_or_before(
+                    &rates, date, cutoff, false
+                )),
+                "fx on_or_before mismatch for {date} cutoff={cutoff:?}"
+            );
+            for &start in &dates {
+                assert_eq!(
+                    fx_key(select_latest_fx_rate_in_range(
+                        &rates, start, date, cutoff, true
+                    )),
+                    fx_key(select_latest_fx_rate_in_range(
+                        &rates, start, date, cutoff, false
+                    )),
+                    "fx in_range mismatch for {start}..={date} cutoff={cutoff:?}"
+                );
+            }
+        }
+    }
+}

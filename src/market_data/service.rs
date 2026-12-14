@@ -134,13 +134,24 @@ impl MarketDataService {
     ) -> Result<Option<PricePoint>> {
         let asset = asset.normalized();
         let asset_id = AssetId::from_asset(&asset);
+        self.price_from_store_by_id(&asset_id, date, cutoff).await
+    }
+
+    async fn price_from_store_by_id(
+        &self,
+        asset_id: &AssetId,
+        date: NaiveDate,
+        cutoff: Option<DateTime<Utc>>,
+    ) -> Result<Option<PricePoint>> {
         debug!(asset_id = %asset_id, date = %date, "looking up price from store only");
 
-        let prices = self.store.all_prices_shared(&asset_id).await?;
+        let prices = self.store.all_prices_shared(asset_id).await?;
+        let sorted = self.store.prices_sorted_by_date();
 
         if let Some(days) = self.store_lookback_days {
             let start = date - Duration::days(days as i64);
-            if let Some(price) = select_latest_price_in_range(&prices, start, date, cutoff) {
+            if let Some(price) = select_latest_price_in_range(&prices, start, date, cutoff, sorted)
+            {
                 debug!(
                     asset_id = %asset_id,
                     date = %price.as_of_date,
@@ -154,15 +165,15 @@ impl MarketDataService {
                 return Ok(None);
             }
 
-            return Ok(select_earliest_price_on_or_after(&prices, date));
+            return Ok(select_earliest_price_on_or_after(&prices, date, sorted));
         }
 
-        if let Some(price) = select_latest_price_on_or_before(&prices, date, cutoff) {
+        if let Some(price) = select_latest_price_on_or_before(&prices, date, cutoff, sorted) {
             return Ok(Some(price));
         }
 
         if self.allow_future_projection {
-            return Ok(select_earliest_price_on_or_after(&prices, date));
+            return Ok(select_earliest_price_on_or_after(&prices, date, sorted));
         }
 
         Ok(None)
@@ -207,7 +218,7 @@ impl MarketDataService {
         let asset_id = AssetId::from_asset(&asset);
         debug!(asset_id = %asset_id, date = %date, "looking up historical price");
 
-        if let Some(price) = self.price_from_store_at(&asset, date, cutoff).await? {
+        if let Some(price) = self.price_from_store_by_id(&asset_id, date, cutoff).await? {
             debug!(
                 asset_id = %asset_id,
                 date = %price.as_of_date,
@@ -217,21 +228,23 @@ impl MarketDataService {
             return Ok(price);
         }
 
-        for offset in 0..=self.fetch_lookback_days {
-            let target_date = date - Duration::days(offset as i64);
-            if let Some(price) = self
-                .fetch_price_from_sources(&asset, &asset_id, target_date)
-                .await?
-            {
-                info!(
-                    asset_id = %asset_id,
-                    date = %target_date,
-                    price = %price.price,
-                    source = %price.source,
-                    "price fetched and stored"
-                );
-                self.store.put_prices(std::slice::from_ref(&price)).await?;
-                return Ok(price);
+        if self.has_price_sources(&asset) {
+            for offset in 0..=self.fetch_lookback_days {
+                let target_date = date - Duration::days(offset as i64);
+                if let Some(price) = self
+                    .fetch_price_from_sources(&asset, &asset_id, target_date)
+                    .await?
+                {
+                    info!(
+                        asset_id = %asset_id,
+                        date = %target_date,
+                        price = %price.price,
+                        source = %price.source,
+                        "price fetched and stored"
+                    );
+                    self.store.put_prices(std::slice::from_ref(&price)).await?;
+                    return Ok(price);
+                }
             }
         }
 
@@ -408,7 +421,11 @@ impl MarketDataService {
         date: NaiveDate,
     ) -> Result<Option<PricePoint>> {
         let prices = self.store.all_prices_shared(asset_id).await?;
-        Ok(select_latest_price_on_date(&prices, date))
+        Ok(select_latest_price_on_date(
+            &prices,
+            date,
+            self.store.prices_sorted_by_date(),
+        ))
     }
 
     pub async fn fx_close(&self, base: &str, quote: &str, date: NaiveDate) -> Result<FxRatePoint> {
@@ -450,22 +467,24 @@ impl MarketDataService {
             return Ok(rate);
         }
 
-        for offset in 0..=self.fetch_lookback_days {
-            let target_date = date - Duration::days(offset as i64);
-            if let Some(rate) = self
-                .fetch_fx_from_sources(&base, &quote, target_date)
-                .await?
-            {
-                info!(
-                    base = %base,
-                    quote = %quote,
-                    date = %target_date,
-                    rate = %rate.rate,
-                    source = %rate.source,
-                    "FX rate fetched and stored"
-                );
-                self.store.put_fx_rates(std::slice::from_ref(&rate)).await?;
-                return Ok(rate);
+        if self.has_fx_sources() {
+            for offset in 0..=self.fetch_lookback_days {
+                let target_date = date - Duration::days(offset as i64);
+                if let Some(rate) = self
+                    .fetch_fx_from_sources(&base, &quote, target_date)
+                    .await?
+                {
+                    info!(
+                        base = %base,
+                        quote = %quote,
+                        date = %target_date,
+                        rate = %rate.rate,
+                        source = %rate.source,
+                        "FX rate fetched and stored"
+                    );
+                    self.store.put_fx_rates(std::slice::from_ref(&rate)).await?;
+                    return Ok(rate);
+                }
             }
         }
 
@@ -558,27 +577,28 @@ impl MarketDataService {
             }));
         }
 
+        let rates = self.store.all_fx_rates_shared(&base, &quote).await?;
+        let sorted = self.store.fx_rates_sorted_by_date();
+
         if let Some(days) = self.store_lookback_days {
             let start = date - Duration::days(days as i64);
-            let rates = self.store.all_fx_rates_shared(&base, &quote).await?;
-            if let Some(rate) = select_latest_fx_rate_in_range(&rates, start, date, cutoff) {
+            if let Some(rate) = select_latest_fx_rate_in_range(&rates, start, date, cutoff, sorted)
+            {
                 return Ok(Some(rate));
             }
             if !self.allow_future_projection {
                 return Ok(None);
             }
 
-            let rates = self.store.all_fx_rates_shared(&base, &quote).await?;
-            return Ok(select_earliest_fx_rate_on_or_after(&rates, date));
+            return Ok(select_earliest_fx_rate_on_or_after(&rates, date, sorted));
         }
 
-        let rates = self.store.all_fx_rates_shared(&base, &quote).await?;
-        if let Some(rate) = select_latest_fx_rate_on_or_before(&rates, date, cutoff) {
+        if let Some(rate) = select_latest_fx_rate_on_or_before(&rates, date, cutoff, sorted) {
             return Ok(Some(rate));
         }
 
         if self.allow_future_projection {
-            return Ok(select_earliest_fx_rate_on_or_after(&rates, date));
+            return Ok(select_earliest_fx_rate_on_or_after(&rates, date, sorted));
         }
 
         Ok(None)
@@ -615,6 +635,24 @@ impl MarketDataService {
         }
 
         self.store.put_prices(std::slice::from_ref(price)).await
+    }
+
+    fn has_price_sources(&self, asset: &Asset) -> bool {
+        if self.provider.is_some() {
+            return true;
+        }
+        match asset {
+            Asset::Equity { .. } => self.equity_router.is_some(),
+            Asset::Crypto { .. } => self.crypto_router.is_some(),
+            Asset::Kalshi { .. } | Asset::PolymarketUs { .. } => {
+                self.prediction_market_router.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn has_fx_sources(&self) -> bool {
+        self.fx_router.is_some() || self.provider.is_some()
     }
 
     async fn fetch_quote_from_sources(
@@ -819,15 +857,75 @@ fn known_same_day<T: Observation>(observation: &T, cutoff: Option<DateTime<Utc>>
     })
 }
 
+fn select_newest_sorted<T: Observation>(range: &[T], cutoff: Option<DateTime<Utc>>) -> Option<&T> {
+    if range.is_empty() {
+        return None;
+    }
+    if let Some(cutoff_ts) = cutoff {
+        let cutoff_day = cutoff_ts.date_naive();
+        if cutoff_day >= range[0].as_of_date() && cutoff_day <= range[range.len() - 1].as_of_date()
+        {
+            let day_lo = range.partition_point(|p| p.as_of_date() < cutoff_day);
+            let day_hi = day_lo + range[day_lo..].partition_point(|p| p.as_of_date() == cutoff_day);
+            let day_slice = &range[day_lo..day_hi];
+            let known_end = day_slice.partition_point(|p| p.recorded_at() <= cutoff_ts);
+            if known_end > 0 {
+                return Some(&day_slice[known_end - 1]);
+            }
+        }
+    }
+    range.last()
+}
+
+fn select_newest_fx_close_sorted(
+    range: &[FxRatePoint],
+    cutoff: Option<DateTime<Utc>>,
+) -> Option<&FxRatePoint> {
+    if range.is_empty() {
+        return None;
+    }
+    if let Some(cutoff_ts) = cutoff {
+        let cutoff_day = cutoff_ts.date_naive();
+        if cutoff_day >= range[0].as_of_date && cutoff_day <= range[range.len() - 1].as_of_date {
+            let day_lo = range.partition_point(|r| r.as_of_date < cutoff_day);
+            let day_hi = day_lo + range[day_lo..].partition_point(|r| r.as_of_date == cutoff_day);
+            let day_slice = &range[day_lo..day_hi];
+            let known_end = day_slice.partition_point(|r| r.timestamp <= cutoff_ts);
+            if let Some(found) = day_slice[..known_end]
+                .iter()
+                .rev()
+                .find(|r| r.kind == FxRateKind::Close)
+            {
+                return Some(found);
+            }
+        }
+    }
+    range.iter().rev().find(|r| r.kind == FxRateKind::Close)
+}
+
 fn select_latest_price_on_or_before(
     prices: &[PricePoint],
     date: NaiveDate,
     cutoff: Option<DateTime<Utc>>,
+    sorted: bool,
 ) -> Option<PricePoint> {
+    if sorted {
+        let hi = prices.partition_point(|p| p.as_of_date <= date);
+        return select_newest_sorted(&prices[..hi], cutoff).cloned();
+    }
     newest_price(prices.iter().filter(|p| p.as_of_date <= date), cutoff).cloned()
 }
 
-fn select_latest_price_on_date(prices: &[PricePoint], date: NaiveDate) -> Option<PricePoint> {
+fn select_latest_price_on_date(
+    prices: &[PricePoint],
+    date: NaiveDate,
+    sorted: bool,
+) -> Option<PricePoint> {
+    if sorted {
+        let lo = prices.partition_point(|p| p.as_of_date < date);
+        let hi = lo + prices[lo..].partition_point(|p| p.as_of_date == date);
+        return prices[lo..hi].last().cloned();
+    }
     prices
         .iter()
         .filter(|p| p.as_of_date == date)
@@ -840,7 +938,16 @@ fn select_latest_price_in_range(
     start: NaiveDate,
     end: NaiveDate,
     cutoff: Option<DateTime<Utc>>,
+    sorted: bool,
 ) -> Option<PricePoint> {
+    if sorted {
+        if start > end {
+            return None;
+        }
+        let lo = prices.partition_point(|p| p.as_of_date < start);
+        let hi = lo + prices[lo..].partition_point(|p| p.as_of_date <= end);
+        return select_newest_sorted(&prices[lo..hi], cutoff).cloned();
+    }
     newest_price(
         prices
             .iter()
@@ -850,7 +957,21 @@ fn select_latest_price_in_range(
     .cloned()
 }
 
-fn select_earliest_price_on_or_after(prices: &[PricePoint], date: NaiveDate) -> Option<PricePoint> {
+fn select_earliest_price_on_or_after(
+    prices: &[PricePoint],
+    date: NaiveDate,
+    sorted: bool,
+) -> Option<PricePoint> {
+    if sorted {
+        let lo = prices.partition_point(|p| p.as_of_date < date);
+        let first = prices.get(lo)?;
+        let earliest_date = first.as_of_date;
+        let hi = lo + prices[lo..].partition_point(|p| p.as_of_date == earliest_date);
+        let day_slice = &prices[lo..hi];
+        let max_ts = day_slice.last()?.timestamp;
+        let first_max_idx = day_slice.partition_point(|p| p.timestamp < max_ts);
+        return Some(day_slice[first_max_idx].clone());
+    }
     prices
         .iter()
         .filter(|p| p.as_of_date >= date)
@@ -866,7 +987,12 @@ fn select_latest_fx_rate_on_or_before(
     rates: &[FxRatePoint],
     date: NaiveDate,
     cutoff: Option<DateTime<Utc>>,
+    sorted: bool,
 ) -> Option<FxRatePoint> {
+    if sorted {
+        let hi = rates.partition_point(|r| r.as_of_date <= date);
+        return select_newest_fx_close_sorted(&rates[..hi], cutoff).cloned();
+    }
     newest_fx_rate(
         rates
             .iter()
@@ -881,7 +1007,16 @@ fn select_latest_fx_rate_in_range(
     start: NaiveDate,
     end: NaiveDate,
     cutoff: Option<DateTime<Utc>>,
+    sorted: bool,
 ) -> Option<FxRatePoint> {
+    if sorted {
+        if start > end {
+            return None;
+        }
+        let lo = rates.partition_point(|r| r.as_of_date < start);
+        let hi = lo + rates[lo..].partition_point(|r| r.as_of_date <= end);
+        return select_newest_fx_close_sorted(&rates[lo..hi], cutoff).cloned();
+    }
     newest_fx_rate(
         rates.iter().filter(|r| {
             r.kind == FxRateKind::Close && r.as_of_date >= start && r.as_of_date <= end
@@ -894,7 +1029,25 @@ fn select_latest_fx_rate_in_range(
 fn select_earliest_fx_rate_on_or_after(
     rates: &[FxRatePoint],
     date: NaiveDate,
+    sorted: bool,
 ) -> Option<FxRatePoint> {
+    if sorted {
+        let mut lo = rates.partition_point(|r| r.as_of_date < date);
+        while lo < rates.len() {
+            let earliest_date = rates[lo].as_of_date;
+            let hi = lo + rates[lo..].partition_point(|r| r.as_of_date == earliest_date);
+            let day_slice = &rates[lo..hi];
+            if let Some(last_close) = day_slice.iter().rev().find(|r| r.kind == FxRateKind::Close) {
+                let max_ts = last_close.timestamp;
+                return day_slice
+                    .iter()
+                    .find(|r| r.kind == FxRateKind::Close && r.timestamp == max_ts)
+                    .cloned();
+            }
+            lo = hi;
+        }
+        return None;
+    }
     rates
         .iter()
         .filter(|r| r.kind == FxRateKind::Close && r.as_of_date >= date)

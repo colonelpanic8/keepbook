@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use chrono::NaiveDate;
 
+use super::store::{sort_fx_rates, sort_prices};
 use super::{
     AssetId, AssetRegistryEntry, FxRateKind, FxRatePoint, MarketDataStore, PriceKind, PricePoint,
 };
@@ -67,11 +68,21 @@ impl MarketDataStore for ReadThroughMarketDataStore {
             return Ok(Arc::clone(prices));
         }
 
-        let prices = Arc::new(self.inner.get_all_prices(asset_id).await?);
+        let prices = if self.inner.prices_sorted_by_date() {
+            self.inner.all_prices_shared(asset_id).await?
+        } else {
+            let mut items = self.inner.get_all_prices(asset_id).await?;
+            sort_prices(&mut items);
+            Arc::new(items)
+        };
         self.cache()
             .prices
             .insert(asset_id.clone(), Arc::clone(&prices));
         Ok(prices)
+    }
+
+    fn prices_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_prices(&self, prices: &[PricePoint]) -> Result<()> {
@@ -104,9 +115,19 @@ impl MarketDataStore for ReadThroughMarketDataStore {
             return Ok(Arc::clone(rates));
         }
 
-        let rates = Arc::new(self.inner.get_all_fx_rates(base, quote).await?);
+        let rates = if self.inner.fx_rates_sorted_by_date() {
+            self.inner.all_fx_rates_shared(base, quote).await?
+        } else {
+            let mut items = self.inner.get_all_fx_rates(base, quote).await?;
+            sort_fx_rates(&mut items);
+            Arc::new(items)
+        };
         self.cache().fx_rates.insert(key, Arc::clone(&rates));
         Ok(rates)
+    }
+
+    fn fx_rates_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_fx_rates(&self, rates: &[FxRatePoint]) -> Result<()> {

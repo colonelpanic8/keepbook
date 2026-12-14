@@ -9,10 +9,12 @@ use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 use tokio::fs;
 
+use super::store::{compare_fx_rates, compare_prices, sort_fx_rates, sort_prices};
 use super::{
     AssetId, AssetRegistryEntry, FxRateKind, FxRatePoint, MarketDataStore, PriceKind, PricePoint,
 };
 
+#[derive(Clone)]
 pub struct JsonlMarketDataStore {
     base_path: PathBuf,
     cache: Arc<Mutex<JsonlMarketDataCache>>,
@@ -30,13 +32,22 @@ struct CachedRead<T> {
     value: T,
 }
 
+#[derive(Debug, Clone)]
+struct CachedCombined<T> {
+    dir_key: Option<FsCacheKey>,
+    file_keys: Vec<(PathBuf, Option<FsCacheKey>)>,
+    value: Arc<Vec<T>>,
+}
+
 #[derive(Default)]
 struct JsonlMarketDataCache {
-    price_files: HashMap<PathBuf, CachedRead<Vec<PricePoint>>>,
+    price_files: HashMap<PathBuf, CachedRead<Arc<Vec<PricePoint>>>>,
     price_dirs: HashMap<PathBuf, CachedRead<Vec<PathBuf>>>,
-    fx_files: HashMap<PathBuf, CachedRead<Vec<FxRatePoint>>>,
+    all_prices: HashMap<AssetId, CachedCombined<PricePoint>>,
+    fx_files: HashMap<PathBuf, CachedRead<Arc<Vec<FxRatePoint>>>>,
     fx_dirs: HashMap<PathBuf, CachedRead<Vec<PathBuf>>>,
-    asset_index: Option<CachedRead<HashMap<AssetId, AssetRegistryEntry>>>,
+    all_fx_rates: HashMap<(String, String), CachedCombined<FxRatePoint>>,
+    asset_index: Option<CachedRead<Arc<HashMap<AssetId, AssetRegistryEntry>>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
@@ -105,111 +116,117 @@ impl JsonlMarketDataStore {
         file_io::read_jsonl(path).await
     }
 
-    fn price_kind_rank(kind: PriceKind) -> u8 {
-        match kind {
-            PriceKind::Close => 0,
-            PriceKind::AdjClose => 1,
-            PriceKind::Quote => 2,
-        }
-    }
-
-    fn fx_kind_rank(kind: FxRateKind) -> u8 {
-        match kind {
-            FxRateKind::Close => 0,
-        }
-    }
-
     fn sort_prices(items: &mut [PricePoint]) {
-        items.sort_by(|a, b| {
-            a.as_of_date
-                .cmp(&b.as_of_date)
-                .then_with(|| a.timestamp.cmp(&b.timestamp))
-                .then_with(|| Self::price_kind_rank(a.kind).cmp(&Self::price_kind_rank(b.kind)))
-                .then_with(|| a.quote_currency.cmp(&b.quote_currency))
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.price.cmp(&b.price))
-                .then_with(|| a.asset_id.as_str().cmp(b.asset_id.as_str()))
-        });
+        sort_prices(items);
     }
 
     fn sort_fx_rates(items: &mut [FxRatePoint]) {
-        items.sort_by(|a, b| {
-            a.as_of_date
-                .cmp(&b.as_of_date)
-                .then_with(|| a.timestamp.cmp(&b.timestamp))
-                .then_with(|| Self::fx_kind_rank(a.kind).cmp(&Self::fx_kind_rank(b.kind)))
-                .then_with(|| a.base.cmp(&b.base))
-                .then_with(|| a.quote.cmp(&b.quote))
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.rate.cmp(&b.rate))
-        });
+        sort_fx_rates(items);
     }
 
     fn select_latest_price(
         &self,
-        mut prices: Vec<PricePoint>,
+        prices: &[PricePoint],
         date: NaiveDate,
         kind: PriceKind,
     ) -> Option<PricePoint> {
-        prices.retain(|p| p.as_of_date == date && p.kind == kind);
-        prices.into_iter().max_by_key(|p| p.timestamp)
+        let lo = prices.partition_point(|p| p.as_of_date < date);
+        let hi = lo + prices[lo..].partition_point(|p| p.as_of_date == date);
+        prices[lo..hi]
+            .iter()
+            .rev()
+            .find(|p| p.kind == kind)
+            .cloned()
     }
 
     fn select_latest_fx(
         &self,
-        mut rates: Vec<FxRatePoint>,
+        rates: &[FxRatePoint],
         date: NaiveDate,
         kind: FxRateKind,
     ) -> Option<FxRatePoint> {
-        rates.retain(|r| r.as_of_date == date && r.kind == kind);
-        rates.into_iter().max_by_key(|r| r.timestamp)
+        let lo = rates.partition_point(|r| r.as_of_date < date);
+        let hi = lo + rates[lo..].partition_point(|r| r.as_of_date == date);
+        rates[lo..hi].iter().rev().find(|r| r.kind == kind).cloned()
     }
 
-    async fn read_cached_price_file(&self, path: &Path) -> Result<Vec<PricePoint>> {
+    async fn read_cached_price_file(&self, path: &Path) -> Result<Arc<Vec<PricePoint>>> {
         let key = Self::fs_cache_key(path).await?;
+        self.read_cached_price_file_with_key(path, key).await
+    }
+
+    async fn read_cached_price_file_with_key(
+        &self,
+        path: &Path,
+        key: Option<FsCacheKey>,
+    ) -> Result<Arc<Vec<PricePoint>>> {
         {
             let cache = self.cache.lock().expect("market data cache poisoned");
             if let Some(cached) = cache.price_files.get(path) {
                 if cached.key == key {
-                    return Ok(cached.value.clone());
+                    return Ok(Arc::clone(&cached.value));
                 }
             }
         }
 
         let mut prices = self.read_jsonl::<PricePoint>(path).await?;
         Self::sort_prices(&mut prices);
-        let value = prices.clone();
+        let value = Arc::new(prices);
         self.cache
             .lock()
             .expect("market data cache poisoned")
             .price_files
-            .insert(path.to_path_buf(), CachedRead { key, value });
-        Ok(prices)
+            .insert(
+                path.to_path_buf(),
+                CachedRead {
+                    key,
+                    value: Arc::clone(&value),
+                },
+            );
+        Ok(value)
     }
 
-    async fn read_cached_fx_file(&self, path: &Path) -> Result<Vec<FxRatePoint>> {
+    async fn read_cached_fx_file(&self, path: &Path) -> Result<Arc<Vec<FxRatePoint>>> {
         let key = Self::fs_cache_key(path).await?;
+        self.read_cached_fx_file_with_key(path, key).await
+    }
+
+    async fn read_cached_fx_file_with_key(
+        &self,
+        path: &Path,
+        key: Option<FsCacheKey>,
+    ) -> Result<Arc<Vec<FxRatePoint>>> {
         {
             let cache = self.cache.lock().expect("market data cache poisoned");
             if let Some(cached) = cache.fx_files.get(path) {
                 if cached.key == key {
-                    return Ok(cached.value.clone());
+                    return Ok(Arc::clone(&cached.value));
                 }
             }
         }
 
         let mut rates = self.read_jsonl::<FxRatePoint>(path).await?;
         Self::sort_fx_rates(&mut rates);
-        let value = rates.clone();
+        let value = Arc::new(rates);
         self.cache
             .lock()
             .expect("market data cache poisoned")
             .fx_files
-            .insert(path.to_path_buf(), CachedRead { key, value });
-        Ok(rates)
+            .insert(
+                path.to_path_buf(),
+                CachedRead {
+                    key,
+                    value: Arc::clone(&value),
+                },
+            );
+        Ok(value)
     }
 
-    async fn list_cached_jsonl_files(&self, dir: &Path, is_fx: bool) -> Result<Vec<PathBuf>> {
+    async fn list_cached_jsonl_files_with_key(
+        &self,
+        dir: &Path,
+        is_fx: bool,
+    ) -> Result<(Option<FsCacheKey>, Vec<PathBuf>)> {
         let key = Self::fs_cache_key(dir).await?;
         {
             let cache = self.cache.lock().expect("market data cache poisoned");
@@ -220,7 +237,7 @@ impl JsonlMarketDataStore {
             };
             if let Some(cached) = cached {
                 if cached.key == key {
-                    return Ok(cached.value.clone());
+                    return Ok((key, cached.value.clone()));
                 }
             }
         }
@@ -235,8 +252,14 @@ impl JsonlMarketDataStore {
                 } else {
                     &mut cache.price_dirs
                 };
-                target.insert(dir.to_path_buf(), CachedRead { key, value });
-                return Ok(Vec::new());
+                target.insert(
+                    dir.to_path_buf(),
+                    CachedRead {
+                        key: key.clone(),
+                        value,
+                    },
+                );
+                return Ok((key, Vec::new()));
             }
             Err(e) => return Err(e).context("Failed to read market data directory"),
         };
@@ -257,18 +280,24 @@ impl JsonlMarketDataStore {
         } else {
             &mut cache.price_dirs
         };
-        target.insert(dir.to_path_buf(), CachedRead { key, value });
-        Ok(files)
+        target.insert(
+            dir.to_path_buf(),
+            CachedRead {
+                key: key.clone(),
+                value,
+            },
+        );
+        Ok((key, files))
     }
 
-    async fn read_cached_asset_index(&self) -> Result<HashMap<AssetId, AssetRegistryEntry>> {
+    async fn read_cached_asset_index(&self) -> Result<Arc<HashMap<AssetId, AssetRegistryEntry>>> {
         let path = self.assets_index_file();
         let key = Self::fs_cache_key(&path).await?;
         {
             let cache = self.cache.lock().expect("market data cache poisoned");
             if let Some(cached) = &cache.asset_index {
                 if cached.key == key {
-                    return Ok(cached.value.clone());
+                    return Ok(Arc::clone(&cached.value));
                 }
             }
         }
@@ -279,31 +308,31 @@ impl JsonlMarketDataStore {
             by_id.insert(entry.id.clone(), entry);
         }
 
-        let value = by_id.clone();
+        let value = Arc::new(by_id);
         self.cache
             .lock()
             .expect("market data cache poisoned")
-            .asset_index = Some(CachedRead { key, value });
-        Ok(by_id)
+            .asset_index = Some(CachedRead {
+            key,
+            value: Arc::clone(&value),
+        });
+        Ok(value)
     }
 
     fn invalidate_price_dir(&self, asset_id: &AssetId) -> Result<()> {
         let dir = self.prices_dir(asset_id)?;
-        self.cache
-            .lock()
-            .expect("market data cache poisoned")
-            .price_dirs
-            .remove(&dir);
+        let mut cache = self.cache.lock().expect("market data cache poisoned");
+        cache.price_dirs.remove(&dir);
+        cache.all_prices.remove(asset_id);
         Ok(())
     }
 
     fn invalidate_fx_dir(&self, base: &str, quote: &str) {
         let dir = self.fx_dir(base, quote);
-        self.cache
-            .lock()
-            .expect("market data cache poisoned")
-            .fx_dirs
-            .remove(&dir);
+        let pair_key = (sanitize_code(base), sanitize_code(quote));
+        let mut cache = self.cache.lock().expect("market data cache poisoned");
+        cache.fx_dirs.remove(&dir);
+        cache.all_fx_rates.remove(&pair_key);
     }
 
     fn clear_cache(&self) {
@@ -321,20 +350,81 @@ impl MarketDataStore for JsonlMarketDataStore {
     ) -> Result<Option<PricePoint>> {
         let path = self.price_file(asset_id, date)?;
         let prices = self.read_cached_price_file(&path).await?;
-        Ok(self.select_latest_price(prices, date, kind))
+        Ok(self.select_latest_price(&prices, date, kind))
     }
 
     async fn get_all_prices(&self, asset_id: &AssetId) -> Result<Vec<PricePoint>> {
-        let prices_dir = self.prices_dir(asset_id)?;
-        let mut all_prices = Vec::new();
+        Ok(self.all_prices_shared(asset_id).await?.as_ref().clone())
+    }
 
-        for path in self.list_cached_jsonl_files(&prices_dir, false).await? {
-            let prices = self.read_cached_price_file(&path).await?;
-            all_prices.extend(prices);
+    async fn all_prices_shared(&self, asset_id: &AssetId) -> Result<Arc<Vec<PricePoint>>> {
+        let prices_dir = self.prices_dir(asset_id)?;
+        let (dir_key, files) = self
+            .list_cached_jsonl_files_with_key(&prices_dir, false)
+            .await?;
+
+        let mut file_keys = Vec::with_capacity(files.len());
+        for path in &files {
+            file_keys.push((path.clone(), Self::fs_cache_key(path).await?));
         }
 
-        Self::sort_prices(&mut all_prices);
-        Ok(all_prices)
+        {
+            let cache = self.cache.lock().expect("market data cache poisoned");
+            if let Some(cached) = cache.all_prices.get(asset_id) {
+                if cached.dir_key == dir_key && cached.file_keys == file_keys {
+                    return Ok(Arc::clone(&cached.value));
+                }
+            }
+        }
+
+        let combined = if file_keys.is_empty() {
+            Arc::new(Vec::new())
+        } else if file_keys.len() == 1 {
+            self.read_cached_price_file_with_key(&file_keys[0].0, file_keys[0].1.clone())
+                .await?
+        } else {
+            let mut chunks = Vec::with_capacity(file_keys.len());
+            let mut total_len = 0usize;
+            for (path, key) in &file_keys {
+                let chunk = self
+                    .read_cached_price_file_with_key(path, key.clone())
+                    .await?;
+                total_len += chunk.len();
+                chunks.push(chunk);
+            }
+            let mut all_prices = Vec::with_capacity(total_len);
+            let mut needs_sort = false;
+            for chunk in &chunks {
+                if let (Some(prev_last), Some(next_first)) = (all_prices.last(), chunk.first()) {
+                    if compare_prices(prev_last, next_first).is_gt() {
+                        needs_sort = true;
+                    }
+                }
+                all_prices.extend_from_slice(chunk);
+            }
+            if needs_sort {
+                Self::sort_prices(&mut all_prices);
+            }
+            Arc::new(all_prices)
+        };
+
+        self.cache
+            .lock()
+            .expect("market data cache poisoned")
+            .all_prices
+            .insert(
+                asset_id.clone(),
+                CachedCombined {
+                    dir_key,
+                    file_keys,
+                    value: Arc::clone(&combined),
+                },
+            );
+        Ok(combined)
+    }
+
+    fn prices_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_prices(&self, prices: &[PricePoint]) -> Result<()> {
@@ -382,20 +472,82 @@ impl MarketDataStore for JsonlMarketDataStore {
     ) -> Result<Option<FxRatePoint>> {
         let path = self.fx_file(base, quote, date);
         let rates = self.read_cached_fx_file(&path).await?;
-        Ok(self.select_latest_fx(rates, date, kind))
+        Ok(self.select_latest_fx(&rates, date, kind))
     }
 
     async fn get_all_fx_rates(&self, base: &str, quote: &str) -> Result<Vec<FxRatePoint>> {
-        let fx_dir = self.fx_dir(base, quote);
-        let mut all_rates = Vec::new();
+        Ok(self
+            .all_fx_rates_shared(base, quote)
+            .await?
+            .as_ref()
+            .clone())
+    }
 
-        for path in self.list_cached_jsonl_files(&fx_dir, true).await? {
-            let rates = self.read_cached_fx_file(&path).await?;
-            all_rates.extend(rates);
+    async fn all_fx_rates_shared(&self, base: &str, quote: &str) -> Result<Arc<Vec<FxRatePoint>>> {
+        let fx_dir = self.fx_dir(base, quote);
+        let pair_key = (sanitize_code(base), sanitize_code(quote));
+        let (dir_key, files) = self.list_cached_jsonl_files_with_key(&fx_dir, true).await?;
+
+        let mut file_keys = Vec::with_capacity(files.len());
+        for path in &files {
+            file_keys.push((path.clone(), Self::fs_cache_key(path).await?));
         }
 
-        Self::sort_fx_rates(&mut all_rates);
-        Ok(all_rates)
+        {
+            let cache = self.cache.lock().expect("market data cache poisoned");
+            if let Some(cached) = cache.all_fx_rates.get(&pair_key) {
+                if cached.dir_key == dir_key && cached.file_keys == file_keys {
+                    return Ok(Arc::clone(&cached.value));
+                }
+            }
+        }
+
+        let combined = if file_keys.is_empty() {
+            Arc::new(Vec::new())
+        } else if file_keys.len() == 1 {
+            self.read_cached_fx_file_with_key(&file_keys[0].0, file_keys[0].1.clone())
+                .await?
+        } else {
+            let mut chunks = Vec::with_capacity(file_keys.len());
+            let mut total_len = 0usize;
+            for (path, key) in &file_keys {
+                let chunk = self.read_cached_fx_file_with_key(path, key.clone()).await?;
+                total_len += chunk.len();
+                chunks.push(chunk);
+            }
+            let mut all_rates = Vec::with_capacity(total_len);
+            let mut needs_sort = false;
+            for chunk in &chunks {
+                if let (Some(prev_last), Some(next_first)) = (all_rates.last(), chunk.first()) {
+                    if compare_fx_rates(prev_last, next_first).is_gt() {
+                        needs_sort = true;
+                    }
+                }
+                all_rates.extend_from_slice(chunk);
+            }
+            if needs_sort {
+                Self::sort_fx_rates(&mut all_rates);
+            }
+            Arc::new(all_rates)
+        };
+
+        self.cache
+            .lock()
+            .expect("market data cache poisoned")
+            .all_fx_rates
+            .insert(
+                pair_key,
+                CachedCombined {
+                    dir_key,
+                    file_keys,
+                    value: Arc::clone(&combined),
+                },
+            );
+        Ok(combined)
+    }
+
+    fn fx_rates_sorted_by_date(&self) -> bool {
+        true
     }
 
     async fn put_fx_rates(&self, rates: &[FxRatePoint]) -> Result<()> {
