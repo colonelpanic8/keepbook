@@ -1,6 +1,43 @@
 use super::*;
+use crate::config::TagsConfig;
 use crate::models::TransactionStandardizedMetadata;
 use std::collections::HashMap;
+
+fn effective_transaction_tags(
+    annotation: Option<&TransactionAnnotation>,
+    provider_hierarchy: &VirtualTagHierarchy,
+    tags_config: &TagsConfig,
+) -> Vec<String> {
+    effective_transaction_tags_with_resolver(
+        annotation,
+        provider_hierarchy,
+        &tags_config.resolver(),
+    )
+}
+
+fn effective_transaction_subtags(
+    annotation: Option<&TransactionAnnotation>,
+    provider_hierarchy: &VirtualTagHierarchy,
+    tags_config: &TagsConfig,
+) -> Vec<String> {
+    effective_transaction_subtags_with_resolver(
+        annotation,
+        provider_hierarchy,
+        &tags_config.resolver(),
+    )
+}
+
+fn provider_virtual_tag_hierarchy(
+    metadata: Option<&TransactionStandardizedMetadata>,
+    synchronizer_data: &Value,
+    tags_config: &TagsConfig,
+) -> VirtualTagHierarchy {
+    provider_virtual_tag_hierarchy_with_resolver(
+        metadata,
+        synchronizer_data,
+        &tags_config.resolver(),
+    )
+}
 
 fn tags_config() -> TagsConfig {
     TagsConfig {
@@ -130,4 +167,59 @@ fn explicit_tags_suppress_provider_virtual_subtags() {
         effective_transaction_subtags(Some(&annotation), &provider, &TagsConfig::default())
             .is_empty()
     );
+}
+
+#[test]
+fn tag_resolver_matches_tags_config_on_aliases_cycles_and_hierarchies() {
+    let config = TagsConfig {
+        aliases: HashMap::from([
+            ("Food & Drink".to_string(), "food_alias".to_string()),
+            ("food-alias".to_string(), "Food".to_string()),
+            ("LoopA".to_string(), "LoopB".to_string()),
+            ("LoopB".to_string(), "LoopA".to_string()),
+        ]),
+        parents: HashMap::from([
+            ("Groceries".to_string(), vec!["Food".to_string()]),
+            (
+                "Organic".to_string(),
+                vec!["Groceries".to_string(), "Health".to_string()],
+            ),
+            ("Cycle1".to_string(), vec!["Cycle2".to_string()]),
+            ("Cycle2".to_string(), vec!["Cycle1".to_string()]),
+        ]),
+    };
+    let resolver = config.resolver();
+
+    for raw in [
+        "FOOD_AND_DRINK",
+        "food & drink",
+        "groceries",
+        "Organic",
+        "LoopA",
+        "LoopB",
+        "Cycle1",
+        "Unknown_Category",
+        "   ",
+    ] {
+        assert_eq!(
+            resolver.canonical_label(raw),
+            config.canonical_label(raw),
+            "canonical_label mismatch for {raw:?}"
+        );
+        assert_eq!(
+            resolver.canonical_provider_label(raw),
+            config.canonical_provider_label(raw),
+            "canonical_provider_label mismatch for {raw:?}"
+        );
+        assert_eq!(
+            resolver.root_tags_for(raw),
+            config.root_tags_for(raw),
+            "root_tags_for mismatch for {raw:?}"
+        );
+        assert_eq!(
+            resolver.parent_root_tags_for(raw),
+            config.parent_root_tags_for(raw),
+            "parent_root_tags_for mismatch for {raw:?}"
+        );
+    }
 }

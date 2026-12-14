@@ -19,7 +19,8 @@ use crate::portfolio::PortfolioSnapshot;
 use crate::storage::Storage;
 
 use super::classification::{
-    effective_transaction_subtags, effective_transaction_tags, provider_virtual_tag_hierarchy,
+    effective_transaction_hierarchy_with_resolver, has_explicit_annotation_hierarchy,
+    provider_virtual_tag_hierarchy_with_resolver,
 };
 use super::ignore_rules::{TransactionIgnoreInput, TransactionIgnoreMatcher};
 use super::portfolio::is_virtual_account_id;
@@ -425,6 +426,8 @@ pub async fn list_transactions(
         })
         .collect();
 
+    let tag_resolver = config.tags.resolver();
+
     for account in accounts {
         let account_ignored = !ignored_account_tags.is_empty()
             && account.tags.iter().any(|tag| {
@@ -517,15 +520,22 @@ pub async fn list_transactions(
                 }
             });
             let raw_annotation = annotations_by_tx.get(&tx.id);
-            let provider_hierarchy = provider_virtual_tag_hierarchy(
-                tx.standardized_metadata.as_ref(),
-                &tx.synchronizer_data,
-                &config.tags,
+            let provider_hierarchy = if has_explicit_annotation_hierarchy(raw_annotation) {
+                None
+            } else {
+                Some(provider_virtual_tag_hierarchy_with_resolver(
+                    tx.standardized_metadata.as_ref(),
+                    &tx.synchronizer_data,
+                    &tag_resolver,
+                ))
+            };
+            let hierarchy = effective_transaction_hierarchy_with_resolver(
+                raw_annotation,
+                provider_hierarchy.as_ref(),
+                &tag_resolver,
             );
-            let tags =
-                effective_transaction_tags(raw_annotation, &provider_hierarchy, &config.tags);
-            let subtags =
-                effective_transaction_subtags(raw_annotation, &provider_hierarchy, &config.tags);
+            let tags = hierarchy.tags;
+            let subtags = hierarchy.subtags;
 
             output.push(TransactionOutput {
                 id: tx.id.to_string(),

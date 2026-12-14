@@ -13,7 +13,8 @@ use crate::models::{Id, TransactionAnnotation, TransactionAnnotationPatch};
 use crate::storage::{find_account, find_connection, Storage};
 
 use super::classification::{
-    effective_transaction_subtags, effective_transaction_tags, provider_virtual_tag_hierarchy,
+    effective_transaction_hierarchy_with_resolver, has_explicit_annotation_hierarchy,
+    provider_virtual_tag_hierarchy_with_resolver,
 };
 use super::maybe_auto_commit;
 
@@ -376,6 +377,8 @@ async fn apply_transaction_rules_with_auto_commit(
     let mut updates = Vec::new();
     let timestamp = Utc::now();
 
+    let tag_resolver = config.tags.resolver();
+
     for account_id in account_ids {
         let Some(account) = accounts_by_id.get(&account_id) else {
             continue;
@@ -402,20 +405,30 @@ async fn apply_transaction_rules_with_auto_commit(
             {
                 continue;
             }
-            let provider_hierarchy = provider_virtual_tag_hierarchy(
-                tx.standardized_metadata.as_ref(),
-                &tx.synchronizer_data,
-                &config.tags,
-            );
-            let match_tags =
-                effective_transaction_tags(existing_annotation, &provider_hierarchy, &config.tags);
-            let match_subtags = effective_transaction_subtags(
+            let provider_hierarchy = if has_explicit_annotation_hierarchy(existing_annotation) {
+                None
+            } else {
+                Some(provider_virtual_tag_hierarchy_with_resolver(
+                    tx.standardized_metadata.as_ref(),
+                    &tx.synchronizer_data,
+                    &tag_resolver,
+                ))
+            };
+            let match_hierarchy = effective_transaction_hierarchy_with_resolver(
                 existing_annotation,
-                &provider_hierarchy,
-                &config.tags,
+                provider_hierarchy.as_ref(),
+                &tag_resolver,
             );
-            let match_tag = match_tags.first().map(String::as_str).unwrap_or("");
-            let match_subtag = match_subtags.first().map(String::as_str).unwrap_or("");
+            let match_tag = match_hierarchy
+                .tags
+                .first()
+                .map(String::as_str)
+                .unwrap_or("");
+            let match_subtag = match_hierarchy
+                .subtags
+                .first()
+                .map(String::as_str)
+                .unwrap_or("");
             let existing_description = existing_annotation
                 .and_then(|annotation| annotation.description.as_deref())
                 .map(str::trim)

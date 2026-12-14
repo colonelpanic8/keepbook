@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::config::TagsConfig;
+use crate::config::TagResolver;
 use crate::models::{TransactionAnnotation, TransactionStandardizedMetadata};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -9,34 +9,52 @@ pub(crate) struct VirtualTagHierarchy {
     pub subtags: Vec<String>,
 }
 
-pub(crate) fn effective_transaction_tags(
+pub(crate) fn has_explicit_annotation_hierarchy(
+    annotation: Option<&TransactionAnnotation>,
+) -> bool {
+    annotation.is_some_and(|ann| ann.tags.is_some() || ann.subtags.is_some())
+}
+
+pub(crate) fn effective_transaction_hierarchy_with_resolver(
+    annotation: Option<&TransactionAnnotation>,
+    provider_hierarchy: Option<&VirtualTagHierarchy>,
+    resolver: &TagResolver,
+) -> VirtualTagHierarchy {
+    if let Some(hierarchy) = explicit_annotation_hierarchy_with_resolver(annotation, resolver) {
+        return hierarchy;
+    }
+
+    provider_hierarchy.cloned().unwrap_or_default()
+}
+
+pub(crate) fn effective_transaction_tags_with_resolver(
     annotation: Option<&TransactionAnnotation>,
     provider_hierarchy: &VirtualTagHierarchy,
-    tags_config: &TagsConfig,
+    resolver: &TagResolver,
 ) -> Vec<String> {
-    if let Some(hierarchy) = explicit_annotation_hierarchy(annotation, tags_config) {
+    if let Some(hierarchy) = explicit_annotation_hierarchy_with_resolver(annotation, resolver) {
         return hierarchy.tags;
     }
 
     provider_hierarchy.tags.clone()
 }
 
-pub(crate) fn effective_transaction_subtags(
+pub(crate) fn effective_transaction_subtags_with_resolver(
     annotation: Option<&TransactionAnnotation>,
     provider_hierarchy: &VirtualTagHierarchy,
-    tags_config: &TagsConfig,
+    resolver: &TagResolver,
 ) -> Vec<String> {
-    if let Some(hierarchy) = explicit_annotation_hierarchy(annotation, tags_config) {
+    if let Some(hierarchy) = explicit_annotation_hierarchy_with_resolver(annotation, resolver) {
         return hierarchy.subtags;
     }
 
     provider_hierarchy.subtags.clone()
 }
 
-pub(crate) fn provider_virtual_tag_hierarchy(
+pub(crate) fn provider_virtual_tag_hierarchy_with_resolver(
     metadata: Option<&TransactionStandardizedMetadata>,
     synchronizer_data: &Value,
-    tags_config: &TagsConfig,
+    resolver: &TagResolver,
 ) -> VirtualTagHierarchy {
     let mut labels = Vec::new();
 
@@ -47,7 +65,7 @@ pub(crate) fn provider_virtual_tag_hierarchy(
         for value in category_path {
             if let Some(label) = value
                 .as_str()
-                .and_then(|value| tags_config.canonical_provider_label(value))
+                .and_then(|value| resolver.canonical_provider_label(value))
             {
                 push_unique(&mut labels, label);
             }
@@ -57,24 +75,28 @@ pub(crate) fn provider_virtual_tag_hierarchy(
     if let Some(label) = synchronizer_data
         .get("etu_standard_expense_category_code")
         .and_then(|value| value.as_str())
-        .and_then(|value| tags_config.canonical_provider_label(value))
+        .and_then(|value| resolver.canonical_provider_label(value))
     {
         push_unique(&mut labels, label);
     }
 
     if let Some(label) = metadata
         .and_then(|metadata| metadata.merchant_category_label.as_deref())
-        .and_then(|value| tags_config.canonical_provider_label(value))
+        .and_then(|value| resolver.canonical_provider_label(value))
     {
         push_unique(&mut labels, label);
     }
 
-    hierarchy_for_labels(labels, tags_config)
+    if labels.is_empty() {
+        return VirtualTagHierarchy::default();
+    }
+
+    hierarchy_for_labels_with_resolver(labels, resolver)
 }
 
-fn explicit_annotation_hierarchy(
+fn explicit_annotation_hierarchy_with_resolver(
     annotation: Option<&TransactionAnnotation>,
-    tags_config: &TagsConfig,
+    resolver: &TagResolver,
 ) -> Option<VirtualTagHierarchy> {
     let annotation = annotation?;
     if annotation.tags.is_none() && annotation.subtags.is_none() {
@@ -84,10 +106,10 @@ fn explicit_annotation_hierarchy(
     let mut hierarchy = VirtualTagHierarchy::default();
     if let Some(tags) = &annotation.tags {
         for tag in tags {
-            let Some(label) = tags_config.canonical_label(tag) else {
+            let Some(label) = resolver.canonical_label(tag) else {
                 continue;
             };
-            let roots = tags_config.root_tags_for(&label);
+            let roots = resolver.root_tags_for(&label);
             for root in &roots {
                 push_unique(&mut hierarchy.tags, root.clone());
             }
@@ -99,10 +121,10 @@ fn explicit_annotation_hierarchy(
 
     if let Some(subtags) = &annotation.subtags {
         for subtag in subtags {
-            let Some(label) = tags_config.canonical_label(subtag) else {
+            let Some(label) = resolver.canonical_label(subtag) else {
                 continue;
             };
-            for root in tags_config.parent_root_tags_for(&label) {
+            for root in resolver.parent_root_tags_for(&label) {
                 push_unique(&mut hierarchy.tags, root);
             }
             if !hierarchy
@@ -118,12 +140,15 @@ fn explicit_annotation_hierarchy(
     Some(hierarchy)
 }
 
-fn hierarchy_for_labels(labels: Vec<String>, tags_config: &TagsConfig) -> VirtualTagHierarchy {
-    let labels = tags_config.canonicalize_labels(labels);
+fn hierarchy_for_labels_with_resolver(
+    labels: Vec<String>,
+    resolver: &TagResolver,
+) -> VirtualTagHierarchy {
+    let labels = resolver.canonicalize_labels(labels);
     let mut hierarchy = VirtualTagHierarchy::default();
 
     for label in &labels {
-        let roots = tags_config.root_tags_for(label);
+        let roots = resolver.root_tags_for(label);
         for root in roots {
             push_unique(&mut hierarchy.tags, root);
         }

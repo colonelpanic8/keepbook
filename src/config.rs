@@ -153,6 +153,12 @@ pub struct TagsConfig {
 }
 
 impl TagsConfig {
+    /// Build a pre-indexed resolver for repeated tag lookups across many
+    /// transactions without linearly scanning aliases and parent maps each time.
+    pub fn resolver(&self) -> TagResolver {
+        TagResolver::from_config(self)
+    }
+
     pub fn canonical_label(&self, raw: &str) -> Option<String> {
         self.configured_canonical_label(raw, &mut HashSet::new())
             .or_else(|| normalized_user_label(raw))
@@ -272,23 +278,251 @@ impl TagsConfig {
     }
 }
 
+/// Pre-indexed view of [`TagsConfig`] for O(1) alias, canonical-label, and
+/// hierarchy root lookups across large transaction lists.
+#[derive(Debug, Clone, Default)]
+pub struct TagResolver {
+    configured_canonical: HashMap<String, String>,
+    cyclic_aliases: HashSet<String>,
+    parent_roots: HashMap<String, Vec<String>>,
+}
+
+impl TagResolver {
+    pub fn from_config(config: &TagsConfig) -> Self {
+        let mut alias_map: HashMap<String, String> = HashMap::with_capacity(config.aliases.len());
+        for (alias, target) in &config.aliases {
+            if let Some(key) = label_lookup_key(alias) {
+                alias_map.entry(key).or_insert_with(|| target.clone());
+            }
+        }
+
+        let mut known_labels: HashMap<String, String> = HashMap::new();
+        for (child, parents) in &config.parents {
+            if let (Some(key), Some(label)) =
+                (label_lookup_key(child), normalized_user_label(child))
+            {
+                known_labels.entry(key).or_insert(label);
+            }
+            for parent in parents {
+                if let (Some(key), Some(label)) =
+                    (label_lookup_key(parent), normalized_user_label(parent))
+                {
+                    known_labels.entry(key).or_insert(label);
+                }
+            }
+        }
+
+        let mut configured_canonical: HashMap<String, String> =
+            HashMap::with_capacity(alias_map.len() + known_labels.len());
+        let mut cyclic_aliases: HashSet<String> = HashSet::new();
+
+        for (key, label) in &known_labels {
+            if !alias_map.contains_key(key) {
+                configured_canonical.insert(key.clone(), label.clone());
+            }
+        }
+
+        for alias_key in alias_map.keys() {
+            let mut seen = HashSet::new();
+            let mut current_key = alias_key.clone();
+            let mut last_target: Option<&str> = None;
+            loop {
+                if let Some(target) = alias_map.get(&current_key) {
+                    if !seen.insert(current_key.clone()) {
+                        cyclic_aliases.insert(alias_key.clone());
+                        break;
+                    }
+                    last_target = Some(target.as_str());
+                    match label_lookup_key(target) {
+                        Some(next_key) => current_key = next_key,
+                        None => {
+                            if let Some(label) = normalized_user_label(target) {
+                                configured_canonical.insert(alias_key.clone(), label);
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    let resolved = known_labels
+                        .get(&current_key)
+                        .cloned()
+                        .or_else(|| last_target.and_then(normalized_user_label));
+                    if let Some(label) = resolved {
+                        configured_canonical.insert(alias_key.clone(), label);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let mut direct_parents: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(config.parents.len());
+        for (child, parents) in &config.parents {
+            let Some(child_key) = label_lookup_key(child) else {
+                continue;
+            };
+            let entry = direct_parents.entry(child_key).or_default();
+            for parent in parents {
+                let canonical_parent = Self::resolve_canonical_with_tables(
+                    parent,
+                    &configured_canonical,
+                    &cyclic_aliases,
+                )
+                .or_else(|| normalized_user_label(parent));
+                if let Some(parent_label) = canonical_parent {
+                    push_unique_label(entry, parent_label);
+                }
+            }
+        }
+
+        let mut parent_roots: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(direct_parents.len());
+        for child_key in direct_parents.keys() {
+            if direct_parents
+                .get(child_key)
+                .is_none_or(|parents| parents.is_empty())
+            {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            seen.insert(child_key.clone());
+            let mut roots = Vec::new();
+            if let Some(parents) = direct_parents.get(child_key) {
+                for parent in parents {
+                    let mut branch_seen = seen.clone();
+                    let parent_roots_branch =
+                        Self::compute_roots(parent, &direct_parents, &mut branch_seen);
+                    if parent_roots_branch.is_empty() {
+                        push_unique_label(&mut roots, parent.clone());
+                    } else {
+                        for root in parent_roots_branch {
+                            push_unique_label(&mut roots, root);
+                        }
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                parent_roots.insert(child_key.clone(), roots);
+            }
+        }
+
+        Self {
+            configured_canonical,
+            cyclic_aliases,
+            parent_roots,
+        }
+    }
+
+    fn compute_roots(
+        canonical: &str,
+        direct_parents: &HashMap<String, Vec<String>>,
+        seen: &mut HashSet<String>,
+    ) -> Vec<String> {
+        let Some(lookup) = label_lookup_key(canonical) else {
+            return Vec::new();
+        };
+        if !seen.insert(lookup.clone()) {
+            return Vec::new();
+        }
+        let Some(parents) = direct_parents.get(&lookup).filter(|p| !p.is_empty()) else {
+            return vec![canonical.to_string()];
+        };
+        let mut roots = Vec::new();
+        for parent in parents {
+            let mut branch_seen = seen.clone();
+            let parent_roots = Self::compute_roots(parent, direct_parents, &mut branch_seen);
+            if parent_roots.is_empty() {
+                push_unique_label(&mut roots, parent.clone());
+            } else {
+                for root in parent_roots {
+                    push_unique_label(&mut roots, root);
+                }
+            }
+        }
+        roots
+    }
+
+    fn resolve_canonical_with_tables(
+        raw: &str,
+        configured_canonical: &HashMap<String, String>,
+        cyclic_aliases: &HashSet<String>,
+    ) -> Option<String> {
+        let lookup = label_lookup_key(raw)?;
+        if let Some(canonical) = configured_canonical.get(&lookup) {
+            return Some(canonical.clone());
+        }
+        if cyclic_aliases.contains(&lookup) {
+            return normalized_user_label(raw);
+        }
+        None
+    }
+
+    pub fn canonical_label(&self, raw: &str) -> Option<String> {
+        Self::resolve_canonical_with_tables(raw, &self.configured_canonical, &self.cyclic_aliases)
+            .or_else(|| normalized_user_label(raw))
+    }
+
+    pub fn canonical_provider_label(&self, raw: &str) -> Option<String> {
+        Self::resolve_canonical_with_tables(raw, &self.configured_canonical, &self.cyclic_aliases)
+            .or_else(|| normalized_display_label(raw))
+    }
+
+    pub fn root_tags_for(&self, raw: &str) -> Vec<String> {
+        let Some(label) = self.canonical_label(raw) else {
+            return Vec::new();
+        };
+        if let Some(lookup) = label_lookup_key(&label) {
+            if let Some(roots) = self.parent_roots.get(&lookup) {
+                return roots.clone();
+            }
+        }
+        vec![label]
+    }
+
+    pub fn parent_root_tags_for(&self, raw: &str) -> Vec<String> {
+        let Some(label) = self.canonical_label(raw) else {
+            return Vec::new();
+        };
+        let Some(lookup) = label_lookup_key(&label) else {
+            return Vec::new();
+        };
+        self.parent_roots.get(&lookup).cloned().unwrap_or_default()
+    }
+
+    pub fn canonicalize_labels(&self, labels: Vec<String>) -> Vec<String> {
+        let mut acc = Vec::with_capacity(labels.len());
+        let mut seen_keys = HashSet::with_capacity(labels.len());
+        for label in labels {
+            if let Some(canonical) = self.canonical_label(&label) {
+                let key = label_lookup_key(&canonical);
+                if seen_keys.insert(key) {
+                    acc.push(canonical);
+                }
+            }
+        }
+        acc
+    }
+}
+
 fn push_unique_label(values: &mut Vec<String>, value: String) {
+    let target_key = label_lookup_key(&value);
     if !values
         .iter()
-        .any(|existing| label_lookup_key(existing) == label_lookup_key(&value))
+        .any(|existing| label_lookup_key(existing) == target_key)
     {
         values.push(value);
     }
 }
 
 fn label_lookup_key(raw: &str) -> Option<String> {
-    let normalized = raw.trim().replace(['_', '-'], " ").replace('&', " and ");
-    let words = normalized
-        .split_whitespace()
-        .flat_map(|word| word.chars())
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(|ch| ch.to_lowercase())
-        .collect::<String>();
+    let mut words = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '&' {
+            words.push_str("and");
+        } else if ch.is_ascii_alphanumeric() {
+            words.push(ch.to_ascii_lowercase());
+        }
+    }
     if words.is_empty() {
         None
     } else {

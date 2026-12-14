@@ -13,7 +13,8 @@ use crate::models::{Account, Asset, Id, TransactionAnnotation, TransactionStatus
 use crate::storage::{find_account, find_connection, Storage};
 
 use super::classification::{
-    effective_transaction_subtags, effective_transaction_tags, provider_virtual_tag_hierarchy,
+    effective_transaction_subtags_with_resolver, effective_transaction_tags_with_resolver,
+    has_explicit_annotation_hierarchy, provider_virtual_tag_hierarchy_with_resolver,
     VirtualTagHierarchy,
 };
 use super::ignore_rules::{TransactionIgnoreInput, TransactionIgnoreMatcher};
@@ -693,6 +694,8 @@ pub async fn spending_report_with_store(
 
     let mut rows: Vec<Row> = Vec::new();
     let mut min_date: Option<NaiveDate> = None;
+    let needs_tag_hierarchy = matches!(group_by, GroupBy::Tag | GroupBy::Subtag);
+    let tag_resolver = needs_tag_hierarchy.then(|| config.tags.resolver());
     let ignore_matcher = TransactionIgnoreMatcher::from_configs(&config.ignore, &config.spending)?;
     let accounts_by_id: HashMap<Id, Account> = storage
         .list_accounts()
@@ -785,6 +788,22 @@ pub async fn spending_report_with_store(
             if annotation_ignores_spending(annotation.as_ref()) {
                 continue;
             }
+            if start_date_opt.is_some_and(|start| local_date < start)
+                || end_date_opt.is_some_and(|end| local_date > end)
+            {
+                continue;
+            }
+
+            let provider_hierarchy = match tag_resolver.as_ref() {
+                Some(resolver) if !has_explicit_annotation_hierarchy(annotation.as_ref()) => {
+                    provider_virtual_tag_hierarchy_with_resolver(
+                        tx.standardized_metadata.as_ref(),
+                        &tx.synchronizer_data,
+                        resolver,
+                    )
+                }
+                _ => VirtualTagHierarchy::default(),
+            };
 
             rows.push(Row {
                 account_id: account_id.clone(),
@@ -792,11 +811,7 @@ pub async fn spending_report_with_store(
                 asset,
                 amount: tx.amount,
                 raw_description: tx.description,
-                provider_hierarchy: provider_virtual_tag_hierarchy(
-                    tx.standardized_metadata.as_ref(),
-                    &tx.synchronizer_data,
-                    &config.tags,
-                ),
+                provider_hierarchy,
                 annotation,
             });
         }
@@ -889,10 +904,12 @@ pub async fn spending_report_with_store(
         if group_by != GroupBy::None {
             let keys: Vec<String> = match group_by {
                 GroupBy::None => vec![],
-                GroupBy::Subtag => effective_transaction_subtags(
+                GroupBy::Subtag => effective_transaction_subtags_with_resolver(
                     row.annotation.as_ref(),
                     &row.provider_hierarchy,
-                    &config.tags,
+                    tag_resolver
+                        .as_ref()
+                        .expect("tag resolver built for subtag grouping"),
                 ),
                 GroupBy::Merchant => vec![row
                     .annotation
@@ -908,10 +925,12 @@ pub async fn spending_report_with_store(
                     vec![close_merchant_key(&description)]
                 }
                 GroupBy::Account => vec![row.account_id.to_string()],
-                GroupBy::Tag => effective_transaction_tags(
+                GroupBy::Tag => effective_transaction_tags_with_resolver(
                     row.annotation.as_ref(),
                     &row.provider_hierarchy,
-                    &config.tags,
+                    tag_resolver
+                        .as_ref()
+                        .expect("tag resolver built for tag grouping"),
                 ),
             };
 
