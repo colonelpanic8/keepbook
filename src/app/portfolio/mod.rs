@@ -382,7 +382,10 @@ pub async fn portfolio_assets(
     let currency = config.reporting_currency.clone();
     let currency_decimals = config.display.currency_decimals;
 
-    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    let storage: Arc<dyn Storage> = Arc::new(ReadThroughStorage::new(storage));
+    let store: Arc<dyn MarketDataStore> = Arc::new(ReadThroughMarketDataStore::new(Arc::new(
+        JsonlMarketDataStore::new(&config.data_dir),
+    )));
     let market_data = Arc::new(configure_history_market_data(
         MarketDataServiceBuilder::new(store, config.data_dir.clone())
             .with_quote_staleness(config.refresh.price_staleness)
@@ -392,6 +395,7 @@ pub async fn portfolio_assets(
         config,
     ));
     let service = PortfolioService::new(storage, market_data);
+    let history = service.load_valuation_history(&[]).await?;
 
     let breakdown_query = |as_of: NaiveDate| PortfolioQuery {
         as_of_date: as_of,
@@ -406,7 +410,7 @@ pub async fn portfolio_assets(
     };
 
     let current_rows = service
-        .asset_breakdown(&breakdown_query(as_of_date))
+        .asset_breakdown_with_history(&history, &breakdown_query(as_of_date), true)
         .await?;
     let current_assets: HashSet<Asset> = current_rows.iter().map(|row| row.asset.clone()).collect();
 
@@ -422,7 +426,7 @@ pub async fn portfolio_assets(
     ] {
         let values = match past_date {
             Some(date) if include_amount_changes => service
-                .asset_breakdown(&breakdown_query(date))
+                .asset_breakdown_with_history(&history, &breakdown_query(date), false)
                 .await?
                 .into_iter()
                 .map(|row| {
@@ -623,15 +627,16 @@ pub async fn portfolio_tax_impact(
         anyhow::bail!("points must be at least 1");
     }
 
+    let storage: Arc<dyn Storage> = Arc::new(ReadThroughStorage::new(storage));
+    let store: Arc<dyn MarketDataStore> = Arc::new(ReadThroughMarketDataStore::new(Arc::new(
+        JsonlMarketDataStore::new(&config.data_dir),
+    )));
     let market_data = Arc::new(
-        MarketDataServiceBuilder::new(
-            Arc::new(JsonlMarketDataStore::new(&config.data_dir)),
-            config.data_dir.clone(),
-        )
-        .with_quote_staleness(config.refresh.price_staleness)
-        .offline_only()
-        .build()
-        .await,
+        MarketDataServiceBuilder::new(store, config.data_dir.clone())
+            .with_quote_staleness(config.refresh.price_staleness)
+            .offline_only()
+            .build()
+            .await,
     );
     let service = PortfolioService::new(storage, market_data);
     let base_query = PortfolioQuery {
@@ -645,7 +650,12 @@ pub async fn portfolio_tax_impact(
         equity_valuation_adjustment: None,
         account_ids: Vec::new(),
     };
-    let base = service.calculate(&base_query).await?;
+    let history = service
+        .load_valuation_history(&base_query.account_ids)
+        .await?;
+    let base = service
+        .calculate_with_history(&history, &base_query)
+        .await?;
     let current_nominal = parse_decimal_arg(&base.total_value, "current nominal net worth")?;
     let current_tax = base
         .prospective_capital_gains_tax
@@ -684,7 +694,7 @@ pub async fn portfolio_tax_impact(
             )),
             ..base_query.clone()
         };
-        let snapshot = service.calculate(&query).await?;
+        let snapshot = service.calculate_with_history(&history, &query).await?;
         let nominal = parse_decimal_arg(&snapshot.total_value, "scenario nominal net worth")?;
         let tax = snapshot
             .prospective_capital_gains_tax

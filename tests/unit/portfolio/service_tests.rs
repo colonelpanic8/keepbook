@@ -37,7 +37,15 @@ fn build_asset_summaries_errors_on_missing_price_cache_entry() {
     let account_map: std::collections::HashMap<Id, Account> = std::collections::HashMap::new();
 
     let err = service
-        .build_asset_summaries(&by_asset, &price_cache, &account_map, false, None, None)
+        .build_asset_summaries(
+            &by_asset,
+            &price_cache,
+            &account_map,
+            true,
+            false,
+            None,
+            None,
+        )
         .unwrap_err();
     assert!(err.to_string().contains("missing valuation"));
 }
@@ -50,14 +58,16 @@ fn build_account_summaries_errors_on_missing_price_cache_entry() {
         vec![AssetBalance::new(asset.clone(), "1")],
     );
 
-    let snapshots = vec![(Id::from_string("acct-1"), snapshot)];
+    let account_id = Id::from_string("acct-1");
+    let parsed_snapshot = super::ParsedSnapshot::from_snapshot(&snapshot);
+    let snapshots = vec![(&account_id, &parsed_snapshot)];
     let price_cache: std::collections::HashMap<Asset, super::AssetValuation> =
         std::collections::HashMap::new();
     let account_map: std::collections::HashMap<Id, Account> = std::collections::HashMap::new();
     let connection_map: std::collections::HashMap<Id, Connection> =
         std::collections::HashMap::new();
 
-    let err = PortfolioService::build_account_summaries(
+    let err = PortfolioService::build_account_summaries_from_parsed(
         &snapshots,
         &[],
         &price_cache,

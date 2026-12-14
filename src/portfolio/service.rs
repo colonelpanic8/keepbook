@@ -52,20 +52,20 @@ impl AssetValuation {
 }
 
 /// Represents a single asset holding from a snapshot.
-struct AssetHolding {
-    account_id: Id,
-    amount: String,
-    cost_basis: Option<String>,
+struct AssetHolding<'a> {
+    account_id: &'a Id,
+    amount: Decimal,
+    cost_basis: Option<Decimal>,
     timestamp: DateTime<Utc>,
 }
 
 /// Aggregated data for a single asset across all accounts.
-struct AssetAggregate {
+struct AssetAggregate<'a> {
     total_amount: Decimal,
     amount_with_cost_basis: Decimal,
     total_cost_basis: Option<Decimal>,
     latest_balance_date: NaiveDate,
-    holdings: Vec<AssetHolding>,
+    holdings: Vec<AssetHolding<'a>>,
 }
 
 #[derive(Debug, Default)]
@@ -80,19 +80,66 @@ struct ResolvedValuationScenario {
     output: PortfolioValuationScenario,
 }
 
+/// One balance entry normalized and parsed once when loaded into [`ValuationHistory`].
+struct ParsedBalance {
+    asset: Asset,
+    amount: std::result::Result<Decimal, rust_decimal::Error>,
+    cost_basis: Option<std::result::Result<Decimal, rust_decimal::Error>>,
+}
+
+impl ParsedBalance {
+    fn from_balance(balance: &crate::models::AssetBalance) -> Self {
+        Self {
+            asset: balance.asset.normalized(),
+            amount: Decimal::from_str(&balance.amount),
+            cost_basis: balance.cost_basis.as_deref().map(Decimal::from_str),
+        }
+    }
+
+    fn amount(&self) -> Result<Decimal> {
+        self.amount.clone().map_err(Into::into)
+    }
+
+    fn cost_basis(&self) -> Result<Option<Decimal>> {
+        self.cost_basis
+            .as_ref()
+            .map(|res| res.clone().map_err(Into::into))
+            .transpose()
+    }
+}
+
+/// One balance snapshot prepared once for reuse across history points.
+struct ParsedSnapshot {
+    timestamp: DateTime<Utc>,
+    balances: Vec<ParsedBalance>,
+}
+
+impl ParsedSnapshot {
+    fn from_snapshot(snapshot: &BalanceSnapshot) -> Self {
+        Self {
+            timestamp: snapshot.timestamp,
+            balances: snapshot
+                .balances
+                .iter()
+                .map(ParsedBalance::from_balance)
+                .collect(),
+        }
+    }
+}
+
 /// One point in time's view of a [`ValuationHistory`].
 struct CalculationContext<'a> {
     account_map: &'a HashMap<Id, Account>,
     connection_map: &'a HashMap<Id, Connection>,
-    filtered_snapshots: Vec<(Id, BalanceSnapshot)>,
-    zero_accounts: Vec<Id>,
+    filtered_snapshots: Vec<(&'a Id, &'a ParsedSnapshot)>,
+    zero_accounts: Vec<&'a Id>,
 }
 
 /// One account's complete balance history, ordered oldest first.
 struct AccountHistory {
     account_id: Id,
     backfill: BalanceBackfillPolicy,
-    snapshots: Vec<BalanceSnapshot>,
+    snapshots: Vec<ParsedSnapshot>,
 }
 
 /// Accounts, connections, and balance history read once and reused across a
@@ -162,48 +209,56 @@ impl PortfolioService {
             query.equity_valuation_adjustment.as_ref(),
             query.currency_decimals,
         )?;
-        let effective_price_cache = match valuation_scenario.as_ref() {
-            Some(scenario) => {
-                Self::apply_equity_valuation_multiplier(&price_cache, scenario.multiplier)
-            }
-            None => price_cache.clone(),
-        };
+        let adjusted_price_cache = valuation_scenario.as_ref().map(|scenario| {
+            Self::apply_equity_valuation_multiplier(&price_cache, scenario.multiplier)
+        });
+        let effective_price_cache = adjusted_price_cache.as_ref().unwrap_or(&price_cache);
 
-        // Build asset summaries and calculate total value
+        let include_assets = matches!(query.grouping, Grouping::Asset | Grouping::Both);
+        let include_accounts = matches!(query.grouping, Grouping::Account | Grouping::Both);
+
+        // Build asset summaries (when requested) and calculate total value
         let (mut asset_summaries, total_value, gains_totals) = self.build_asset_summaries(
             &by_asset_agg,
-            &effective_price_cache,
+            effective_price_cache,
             ctx.account_map,
+            include_assets,
             query.include_detail,
             query.currency_decimals,
             query.capital_gains_tax_rate,
         )?;
 
-        // Build account summaries
-        let mut account_summaries = Self::build_account_summaries(
-            &ctx.filtered_snapshots,
-            &ctx.zero_accounts,
-            &effective_price_cache,
-            ctx.account_map,
-            ctx.connection_map,
-            query.currency_decimals,
-        )?;
+        if include_assets {
+            asset_summaries.sort_by(|a, b| {
+                let a_id = AssetId::from_asset(&a.asset);
+                let b_id = AssetId::from_asset(&b.asset);
+                a_id.as_str().cmp(b_id.as_str())
+            });
+        }
 
-        // Sort for consistent output
-        account_summaries.sort_by(|a, b| a.account_name.cmp(&b.account_name));
-        asset_summaries.sort_by(|a, b| {
-            let a_id = AssetId::from_asset(&a.asset);
-            let b_id = AssetId::from_asset(&b.asset);
-            a_id.as_str().cmp(b_id.as_str())
-        });
+        // Build account summaries only when requested by grouping
+        let account_summaries = if include_accounts {
+            let mut summaries = Self::build_account_summaries_from_parsed(
+                &ctx.filtered_snapshots,
+                &ctx.zero_accounts,
+                effective_price_cache,
+                ctx.account_map,
+                ctx.connection_map,
+                query.currency_decimals,
+            )?;
+            summaries.sort_by(|a, b| a.account_name.cmp(&b.account_name));
+            Some(summaries)
+        } else {
+            None
+        };
 
-        let valuation_issues = Self::collect_valuation_issues(&effective_price_cache);
+        let valuation_issues = Self::collect_valuation_issues(effective_price_cache);
 
         // Build snapshot based on grouping
         let (by_asset, by_account) = match query.grouping {
             Grouping::Asset => (Some(asset_summaries), None),
-            Grouping::Account => (None, Some(account_summaries)),
-            Grouping::Both => (Some(asset_summaries), Some(account_summaries)),
+            Grouping::Account => (None, account_summaries),
+            Grouping::Both => (Some(asset_summaries), account_summaries),
         };
 
         Ok(PortfolioSnapshot {
@@ -247,11 +302,29 @@ impl PortfolioService {
     /// are ignored.
     pub async fn asset_breakdown(&self, query: &PortfolioQuery) -> Result<Vec<AssetBreakdownRow>> {
         let history = self.load_valuation_history(&query.account_ids).await?;
-        let ctx = Self::calculation_context(&history, query.as_of_date, query.as_of_timestamp);
+        self.asset_breakdown_with_history(&history, query, true)
+            .await
+    }
+
+    /// Like [`Self::asset_breakdown`] but reuses a [`ValuationHistory`] already
+    /// loaded for the same `query.account_ids`. When `include_update_metadata`
+    /// is `false`, `amount_last_checked_at` and `amount_last_changed_at` are
+    /// omitted to avoid replaying the full snapshot history when only values
+    /// are needed (e.g. historical comparison dates).
+    pub async fn asset_breakdown_with_history(
+        &self,
+        history: &ValuationHistory,
+        query: &PortfolioQuery,
+        include_update_metadata: bool,
+    ) -> Result<Vec<AssetBreakdownRow>> {
+        let ctx = Self::calculation_context(history, query.as_of_date, query.as_of_timestamp);
 
         let by_key = Self::aggregate_by_asset_liability(&ctx.filtered_snapshots)?;
-        let update_metadata =
-            Self::asset_update_metadata(&history, query.as_of_date, query.as_of_timestamp)?;
+        let update_metadata = if include_update_metadata {
+            Self::asset_update_metadata(history, query.as_of_date, query.as_of_timestamp)?
+        } else {
+            HashMap::new()
+        };
 
         // Value each unique asset only once; both partitions of the same
         // asset share the valuation.
@@ -280,8 +353,8 @@ impl PortfolioService {
 
             let mut holdings = Vec::with_capacity(agg.holdings.len());
             for holding in &agg.holdings {
-                let amount = Decimal::from_str(&holding.amount)?;
-                let account = ctx.account_map.get(&holding.account_id);
+                let amount = holding.amount;
+                let account = ctx.account_map.get(holding.account_id);
                 let account_name = account.map(|a| a.name.clone()).unwrap_or_default();
                 let connection_name = account
                     .and_then(|a| ctx.connection_map.get(&a.connection_id))
@@ -301,6 +374,12 @@ impl PortfolioService {
                     .then_with(|| a.account_id.cmp(&b.account_id))
             });
 
+            let meta = if include_update_metadata {
+                update_metadata.get(&(asset.clone(), *liability))
+            } else {
+                None
+            };
+
             rows.push(AssetBreakdownRow {
                 asset: asset.clone(),
                 liability: *liability,
@@ -309,12 +388,8 @@ impl PortfolioService {
                 price: valuation.price.clone(),
                 price_date: valuation.price_date,
                 price_timestamp: valuation.price_timestamp,
-                amount_last_checked_at: update_metadata
-                    .get(&(asset.clone(), *liability))
-                    .and_then(|metadata| metadata.amount_last_checked_at),
-                amount_last_changed_at: update_metadata
-                    .get(&(asset.clone(), *liability))
-                    .and_then(|metadata| metadata.amount_last_changed_at),
+                amount_last_checked_at: meta.and_then(|metadata| metadata.amount_last_checked_at),
+                amount_last_changed_at: meta.and_then(|metadata| metadata.amount_last_changed_at),
                 fx_rate: valuation.fx_rate.clone(),
                 fx_date: valuation.fx_date,
                 value_issue: valuation.issue(asset),
@@ -364,18 +439,17 @@ impl PortfolioService {
             // Snapshots are ordered by timestamp and eligibility is monotone in
             // it, so everything eligible is a prefix.
             let mut eligible = account.snapshots.partition_point(|snapshot| {
-                snapshot_at_or_before(snapshot, as_of_date, as_of_timestamp)
+                snapshot_at_or_before(snapshot.timestamp, as_of_date, as_of_timestamp)
             });
             if eligible == 0 && matches!(account.backfill, BalanceBackfillPolicy::CarryEarliest) {
                 eligible = account.snapshots.len().min(1);
             }
 
             for snapshot in &account.snapshots[..eligible] {
-                let mut amounts = AccountAmounts::new();
+                let mut amounts = AccountAmounts::with_capacity(snapshot.balances.len());
                 for balance in &snapshot.balances {
-                    let asset = balance.asset.normalized();
-                    let amount = Decimal::from_str(&balance.amount)?;
-                    let key = (asset, amount < Decimal::ZERO);
+                    let amount = balance.amount()?;
+                    let key = (balance.asset.clone(), amount < Decimal::ZERO);
                     *amounts.entry(key).or_insert(Decimal::ZERO) += amount;
                 }
                 events.push((snapshot.timestamp, &account.account_id, amounts));
@@ -391,7 +465,7 @@ impl PortfolioService {
         let mut metadata: HashMap<AssetKey, AssetUpdateMetadata> = HashMap::new();
         let mut account_amounts: HashMap<&Id, AccountAmounts> = HashMap::new();
         let mut account_known_assets: HashMap<&Id, HashSet<AssetKey>> = HashMap::new();
-        let mut totals: AccountAmounts = HashMap::new();
+        let mut deltas: AccountAmounts = HashMap::new();
         let mut index = 0;
 
         while index < events.len() {
@@ -401,40 +475,47 @@ impl PortfolioService {
                 .position(|(candidate, _, _)| *candidate != timestamp)
                 .map(|offset| index + offset)
                 .unwrap_or(events.len());
-            let totals_before = totals.clone();
-            let mut touched_keys = HashSet::new();
+            deltas.clear();
 
-            for (_, account_id, current_amounts) in &events[index..group_end] {
-                let previous_amounts = account_amounts
-                    .insert(*account_id, current_amounts.clone())
-                    .unwrap_or_default();
+            for (_, account_id, current_amounts) in &mut events[index..group_end] {
+                let current_amounts = std::mem::take(current_amounts);
                 let known_assets = account_known_assets.entry(*account_id).or_default();
 
-                for key in previous_amounts.keys().chain(current_amounts.keys()) {
-                    known_assets.insert(key.clone());
-                    touched_keys.insert(key.clone());
-                }
-                for key in known_assets.iter() {
-                    metadata
-                        .entry(key.clone())
-                        .or_default()
-                        .amount_last_checked_at = Some(timestamp);
+                for (key, amount) in &current_amounts {
+                    if !known_assets.contains(key) {
+                        known_assets.insert(key.clone());
+                    }
+                    *deltas.entry(key.clone()).or_insert(Decimal::ZERO) += *amount;
                 }
 
+                let previous_amounts = account_amounts
+                    .insert(*account_id, current_amounts)
+                    .unwrap_or_default();
+
                 for (key, amount) in previous_amounts {
-                    *totals.entry(key).or_insert(Decimal::ZERO) -= amount;
+                    if !known_assets.contains(&key) {
+                        known_assets.insert(key.clone());
+                    }
+                    *deltas.entry(key).or_insert(Decimal::ZERO) -= amount;
                 }
-                for (key, amount) in current_amounts {
-                    *totals.entry(key.clone()).or_insert(Decimal::ZERO) += *amount;
+
+                for key in known_assets.iter() {
+                    if let Some(entry) = metadata.get_mut(key) {
+                        entry.amount_last_checked_at = Some(timestamp);
+                    } else {
+                        metadata.insert(
+                            key.clone(),
+                            AssetUpdateMetadata {
+                                amount_last_checked_at: Some(timestamp),
+                                amount_last_changed_at: None,
+                            },
+                        );
+                    }
                 }
             }
 
-            touched_keys.extend(totals_before.keys().cloned());
-            touched_keys.extend(totals.keys().cloned());
-            for key in touched_keys {
-                let before = totals_before.get(&key).copied().unwrap_or(Decimal::ZERO);
-                let after = totals.get(&key).copied().unwrap_or(Decimal::ZERO);
-                if before != after {
+            for (key, delta) in deltas.drain() {
+                if delta != Decimal::ZERO {
                     metadata.entry(key).or_default().amount_last_changed_at = Some(timestamp);
                 }
             }
@@ -477,13 +558,17 @@ impl PortfolioService {
 
             let mut snapshots = self.storage.get_balance_snapshots(&account.id).await?;
             snapshots.sort_by_key(|snapshot| snapshot.timestamp);
+            let parsed_snapshots = snapshots
+                .iter()
+                .map(ParsedSnapshot::from_snapshot)
+                .collect();
 
             histories.push(AccountHistory {
                 account_id: account.id.clone(),
                 backfill: account_config
                     .and_then(|config| config.balance_backfill)
                     .unwrap_or(BalanceBackfillPolicy::None),
-                snapshots,
+                snapshots: parsed_snapshots,
             });
         }
 
@@ -502,13 +587,13 @@ impl PortfolioService {
         as_of_date: NaiveDate,
         as_of_timestamp: Option<DateTime<Utc>>,
     ) -> CalculationContext<'a> {
-        let mut filtered_snapshots = Vec::new();
+        let mut filtered_snapshots = Vec::with_capacity(history.accounts.len());
         let mut zero_accounts = Vec::new();
 
         for account in &history.accounts {
             if account.snapshots.is_empty() {
                 if matches!(account.backfill, BalanceBackfillPolicy::Zero) {
-                    zero_accounts.push(account.account_id.clone());
+                    zero_accounts.push(&account.account_id);
                 }
                 continue;
             }
@@ -516,21 +601,21 @@ impl PortfolioService {
             // Snapshots are ordered by timestamp and both eligibility rules are
             // monotone in it, so everything eligible is a prefix.
             let eligible = account.snapshots.partition_point(|snapshot| {
-                snapshot_at_or_before(snapshot, as_of_date, as_of_timestamp)
+                snapshot_at_or_before(snapshot.timestamp, as_of_date, as_of_timestamp)
             });
 
             if let Some(snapshot) = account.snapshots[..eligible].last() {
-                filtered_snapshots.push((account.account_id.clone(), snapshot.clone()));
+                filtered_snapshots.push((&account.account_id, snapshot));
                 continue;
             }
 
             match account.backfill {
                 BalanceBackfillPolicy::CarryEarliest => {
                     if let Some(earliest) = account.snapshots.first() {
-                        filtered_snapshots.push((account.account_id.clone(), earliest.clone()));
+                        filtered_snapshots.push((&account.account_id, earliest));
                     }
                 }
-                BalanceBackfillPolicy::Zero => zero_accounts.push(account.account_id.clone()),
+                BalanceBackfillPolicy::Zero => zero_accounts.push(&account.account_id),
                 BalanceBackfillPolicy::None => {}
             }
         }
@@ -544,30 +629,33 @@ impl PortfolioService {
     }
 
     /// Aggregate balances by asset, tracking totals and holdings.
-    fn aggregate_by_asset(
-        snapshots: &[(Id, BalanceSnapshot)],
-    ) -> Result<HashMap<Asset, AssetAggregate>> {
-        let mut by_asset: HashMap<Asset, AssetAggregate> = HashMap::new();
+    fn aggregate_by_asset<'a>(
+        snapshots: &[(&'a Id, &'a ParsedSnapshot)],
+    ) -> Result<HashMap<Asset, AssetAggregate<'a>>> {
+        let mut by_asset: HashMap<Asset, AssetAggregate<'a>> = HashMap::new();
 
         for (account_id, snapshot) in snapshots {
+            let balance_date = snapshot.timestamp.date_naive();
             for asset_balance in &snapshot.balances {
-                let asset_key = asset_balance.asset.normalized();
-                let amount = Decimal::from_str(&asset_balance.amount)?;
-                let balance_date = snapshot.timestamp.date_naive();
+                let amount = asset_balance.amount()?;
+                let cost_basis = asset_balance.cost_basis()?;
 
-                let entry = by_asset
-                    .entry(asset_key.clone())
-                    .or_insert_with(|| AssetAggregate {
-                        total_amount: Decimal::ZERO,
-                        amount_with_cost_basis: Decimal::ZERO,
-                        total_cost_basis: None,
-                        latest_balance_date: balance_date,
-                        holdings: Vec::new(),
-                    });
+                let entry = if let Some(entry) = by_asset.get_mut(&asset_balance.asset) {
+                    entry
+                } else {
+                    by_asset
+                        .entry(asset_balance.asset.clone())
+                        .or_insert_with(|| AssetAggregate {
+                            total_amount: Decimal::ZERO,
+                            amount_with_cost_basis: Decimal::ZERO,
+                            total_cost_basis: None,
+                            latest_balance_date: balance_date,
+                            holdings: Vec::new(),
+                        })
+                };
 
                 entry.total_amount += amount;
-                if let Some(cost_basis) = &asset_balance.cost_basis {
-                    let cost_basis = Decimal::from_str(cost_basis)?;
+                if let Some(cost_basis) = cost_basis {
                     entry.amount_with_cost_basis += amount;
                     entry.total_cost_basis =
                         Some(entry.total_cost_basis.unwrap_or(Decimal::ZERO) + cost_basis);
@@ -576,9 +664,9 @@ impl PortfolioService {
                     entry.latest_balance_date = balance_date;
                 }
                 entry.holdings.push(AssetHolding {
-                    account_id: account_id.clone(),
-                    amount: asset_balance.amount.clone(),
-                    cost_basis: asset_balance.cost_basis.clone(),
+                    account_id,
+                    amount,
+                    cost_basis,
                     timestamp: snapshot.timestamp,
                 });
             }
@@ -590,20 +678,20 @@ impl PortfolioService {
     /// Aggregate balances by (asset, liability), where a holding is a
     /// liability when its amount is negative. Zero-amount holdings count as
     /// non-liability. Mirrors `aggregate_by_asset` otherwise.
-    fn aggregate_by_asset_liability(
-        snapshots: &[(Id, BalanceSnapshot)],
-    ) -> Result<HashMap<(Asset, bool), AssetAggregate>> {
-        let mut by_key: HashMap<(Asset, bool), AssetAggregate> = HashMap::new();
+    fn aggregate_by_asset_liability<'a>(
+        snapshots: &[(&'a Id, &'a ParsedSnapshot)],
+    ) -> Result<HashMap<(Asset, bool), AssetAggregate<'a>>> {
+        let mut by_key: HashMap<(Asset, bool), AssetAggregate<'a>> = HashMap::new();
 
         for (account_id, snapshot) in snapshots {
+            let balance_date = snapshot.timestamp.date_naive();
             for asset_balance in &snapshot.balances {
-                let asset_key = asset_balance.asset.normalized();
-                let amount = Decimal::from_str(&asset_balance.amount)?;
+                let amount = asset_balance.amount()?;
+                let cost_basis = asset_balance.cost_basis()?;
                 let liability = amount < Decimal::ZERO;
-                let balance_date = snapshot.timestamp.date_naive();
 
                 let entry = by_key
-                    .entry((asset_key.clone(), liability))
+                    .entry((asset_balance.asset.clone(), liability))
                     .or_insert_with(|| AssetAggregate {
                         total_amount: Decimal::ZERO,
                         amount_with_cost_basis: Decimal::ZERO,
@@ -613,8 +701,7 @@ impl PortfolioService {
                     });
 
                 entry.total_amount += amount;
-                if let Some(cost_basis) = &asset_balance.cost_basis {
-                    let cost_basis = Decimal::from_str(cost_basis)?;
+                if let Some(cost_basis) = cost_basis {
                     entry.amount_with_cost_basis += amount;
                     entry.total_cost_basis =
                         Some(entry.total_cost_basis.unwrap_or(Decimal::ZERO) + cost_basis);
@@ -623,9 +710,9 @@ impl PortfolioService {
                     entry.latest_balance_date = balance_date;
                 }
                 entry.holdings.push(AssetHolding {
-                    account_id: account_id.clone(),
-                    amount: asset_balance.amount.clone(),
-                    cost_basis: asset_balance.cost_basis.clone(),
+                    account_id,
+                    amount,
+                    cost_basis,
                     timestamp: snapshot.timestamp,
                 });
             }
@@ -637,12 +724,12 @@ impl PortfolioService {
     /// Fetch valuations for all unique assets, caching to avoid duplicate API calls.
     async fn fetch_asset_valuations(
         &self,
-        by_asset: &HashMap<Asset, AssetAggregate>,
+        by_asset: &HashMap<Asset, AssetAggregate<'_>>,
         target_currency: &str,
         as_of_date: NaiveDate,
         as_of_timestamp: Option<DateTime<Utc>>,
     ) -> Result<HashMap<Asset, AssetValuation>> {
-        let mut cache = HashMap::new();
+        let mut cache = HashMap::with_capacity(by_asset.len());
 
         for asset in by_asset.keys() {
             let valuation = self
@@ -660,14 +747,14 @@ impl PortfolioService {
         Ok(cache)
     }
 
-    fn asset_value(agg: &AssetAggregate, valuation: &AssetValuation) -> Option<Decimal> {
+    fn asset_value(agg: &AssetAggregate<'_>, valuation: &AssetValuation) -> Option<Decimal> {
         valuation
             .value
             .map(|unit_price| unit_price * agg.total_amount)
     }
 
     fn equity_value_totals(
-        by_asset: &HashMap<Asset, AssetAggregate>,
+        by_asset: &HashMap<Asset, AssetAggregate<'_>>,
         price_cache: &HashMap<Asset, AssetValuation>,
     ) -> Result<(Decimal, Decimal)> {
         let mut equity_value = Decimal::ZERO;
@@ -690,7 +777,7 @@ impl PortfolioService {
     }
 
     fn resolve_equity_valuation_scenario(
-        by_asset: &HashMap<Asset, AssetAggregate>,
+        by_asset: &HashMap<Asset, AssetAggregate<'_>>,
         price_cache: &HashMap<Asset, AssetValuation>,
         adjustment: Option<&EquityValuationAdjustment>,
         currency_decimals: Option<u32>,
@@ -776,16 +863,22 @@ impl PortfolioService {
     }
 
     /// Build asset summaries from aggregated data and cached valuations.
+    #[allow(clippy::too_many_arguments)]
     fn build_asset_summaries(
         &self,
-        by_asset: &HashMap<Asset, AssetAggregate>,
+        by_asset: &HashMap<Asset, AssetAggregate<'_>>,
         price_cache: &HashMap<Asset, AssetValuation>,
         account_map: &HashMap<Id, Account>,
+        build_summaries: bool,
         include_detail: bool,
         currency_decimals: Option<u32>,
         capital_gains_tax_rate: Option<Decimal>,
     ) -> Result<(Vec<AssetSummary>, Decimal, GainsTotals)> {
-        let mut summaries = Vec::new();
+        let mut summaries = if build_summaries {
+            Vec::with_capacity(by_asset.len())
+        } else {
+            Vec::new()
+        };
         let mut total_value = Decimal::ZERO;
         let mut gains_totals = GainsTotals::default();
 
@@ -829,13 +922,17 @@ impl PortfolioService {
                 );
             }
 
+            if !build_summaries {
+                continue;
+            }
+
             let holdings_detail = if include_detail {
                 Some(Self::build_holdings_detail(
                     &agg.holdings,
                     account_map,
                     valuation.value,
                     currency_decimals,
-                )?)
+                ))
             } else {
                 None
             };
@@ -865,74 +962,64 @@ impl PortfolioService {
 
     /// Build holdings detail for an asset.
     fn build_holdings_detail(
-        holdings: &[AssetHolding],
+        holdings: &[AssetHolding<'_>],
         account_map: &HashMap<Id, Account>,
         unit_value: Option<Decimal>,
         currency_decimals: Option<u32>,
-    ) -> Result<Vec<AccountHolding>> {
-        let mut detail = Vec::new();
+    ) -> Vec<AccountHolding> {
+        let mut detail = Vec::with_capacity(holdings.len());
 
         for holding in holdings {
             let account_name = account_map
-                .get(&holding.account_id)
+                .get(holding.account_id)
                 .map(|a| a.name.clone())
                 .unwrap_or_default();
 
             detail.push(AccountHolding {
                 account_id: holding.account_id.to_string(),
                 account_name,
-                amount: Decimal::from_str(&holding.amount)?.normalize().to_string(),
+                amount: holding.amount.normalize().to_string(),
                 balance_date: holding.timestamp.date_naive(),
                 cost_basis: holding
                     .cost_basis
-                    .as_ref()
-                    .map(|cost_basis| {
-                        Decimal::from_str(cost_basis)
-                            .map(|v| format_base_currency_value(v, currency_decimals))
-                    })
-                    .transpose()?,
-                unrealized_gain: match (&holding.cost_basis, unit_value) {
-                    (Some(cost_basis), Some(unit_value)) => {
-                        let amount = Decimal::from_str(&holding.amount)?;
-                        let cost_basis = Decimal::from_str(cost_basis)?;
-                        Some(format_base_currency_value(
-                            unit_value * amount - cost_basis,
-                            currency_decimals,
-                        ))
-                    }
+                    .map(|v| format_base_currency_value(v, currency_decimals)),
+                unrealized_gain: match (holding.cost_basis, unit_value) {
+                    (Some(cost_basis), Some(unit_value)) => Some(format_base_currency_value(
+                        unit_value * holding.amount - cost_basis,
+                        currency_decimals,
+                    )),
                     _ => None,
                 },
             });
         }
 
-        Ok(detail)
+        detail
     }
 
     /// Build account summaries by aggregating values across assets.
-    fn build_account_summaries(
-        snapshots: &[(Id, BalanceSnapshot)],
-        zero_accounts: &[Id],
+    fn build_account_summaries_from_parsed(
+        snapshots: &[(&Id, &ParsedSnapshot)],
+        zero_accounts: &[&Id],
         price_cache: &HashMap<Asset, AssetValuation>,
         account_map: &HashMap<Id, Account>,
         connection_map: &HashMap<Id, Connection>,
         currency_decimals: Option<u32>,
     ) -> Result<Vec<AccountSummary>> {
         // Track (sum, has_missing_values) per account
-        let mut by_account: HashMap<Id, (Decimal, bool)> = HashMap::new();
+        let mut by_account: HashMap<&Id, (Decimal, bool)> = HashMap::with_capacity(snapshots.len());
 
         for (account_id, snapshot) in snapshots {
             for asset_balance in &snapshot.balances {
-                let asset_key = asset_balance.asset.normalized();
-                let amount = Decimal::from_str(&asset_balance.amount)?;
-                let valuation = price_cache.get(&asset_key).with_context(|| {
+                let amount = asset_balance.amount()?;
+                let valuation = price_cache.get(&asset_balance.asset).with_context(|| {
                     format!(
                         "missing valuation for asset {}",
-                        AssetId::from_asset(&asset_key)
+                        AssetId::from_asset(&asset_balance.asset)
                     )
                 })?;
 
                 let entry = by_account
-                    .entry(account_id.clone())
+                    .entry(*account_id)
                     .or_insert((Decimal::ZERO, false));
 
                 match valuation.value {
@@ -943,31 +1030,28 @@ impl PortfolioService {
         }
 
         let mut summaries: Vec<AccountSummary> = by_account
-            .into_iter()
+            .iter()
             .filter_map(|(account_id, (value, has_missing))| {
-                let account = account_map.get(&account_id)?;
+                let account = account_map.get(*account_id)?;
                 let connection = connection_map.get(&account.connection_id)?;
                 Some(AccountSummary {
                     account_id: account_id.to_string(),
                     account_name: account.name.clone(),
                     connection_name: connection.name().to_string(),
-                    value_in_base: if has_missing {
+                    value_in_base: if *has_missing {
                         None
                     } else {
-                        Some(format_base_currency_value(value, currency_decimals))
+                        Some(format_base_currency_value(*value, currency_decimals))
                     },
                 })
             })
             .collect();
 
         for account_id in zero_accounts {
-            if summaries
-                .iter()
-                .any(|s| s.account_id == account_id.to_string())
-            {
+            if by_account.contains_key(account_id) {
                 continue;
             }
-            let account = match account_map.get(account_id) {
+            let account = match account_map.get(*account_id) {
                 Some(account) => account,
                 None => continue,
             };
@@ -1107,19 +1191,9 @@ impl PortfolioService {
                 } else {
                     // Not `?`: a failed read is reported as a valuation issue
                     // rather than failing every other asset's valuation too.
-                    match self
-                        .market_data
-                        .valuation_price_from_store_at(asset, as_of_date, as_of_timestamp)
+                    self.market_data
+                        .price_close_at(asset, as_of_date, as_of_timestamp)
                         .await
-                    {
-                        Ok(Some(price)) => Ok(price),
-                        Ok(None) => {
-                            self.market_data
-                                .price_close_at(asset, as_of_date, as_of_timestamp)
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    }
                 };
                 let price_point = match price_result {
                     Ok(p) => p,
@@ -1246,13 +1320,13 @@ fn fx_issue(asset: &Asset, error: &anyhow::Error) -> (ValuationIssueReason, Opti
 /// end of day included. With one, only snapshots recorded at or before that
 /// instant, so a point earlier in the day cannot see a later change.
 fn snapshot_at_or_before(
-    snapshot: &BalanceSnapshot,
+    timestamp: DateTime<Utc>,
     as_of_date: NaiveDate,
     as_of_timestamp: Option<DateTime<Utc>>,
 ) -> bool {
     match as_of_timestamp {
-        Some(cutoff) => snapshot.timestamp <= cutoff,
-        None => snapshot.timestamp.date_naive() <= as_of_date,
+        Some(cutoff) => timestamp <= cutoff,
+        None => timestamp.date_naive() <= as_of_date,
     }
 }
 

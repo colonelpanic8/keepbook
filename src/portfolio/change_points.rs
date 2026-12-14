@@ -47,6 +47,9 @@ pub struct ChangePointCollector {
     points: BTreeMap<BucketKey, ChangePoint>,
     /// Track which assets have been held (to know which prices matter).
     held_assets: HashSet<AssetId>,
+    /// Normalized asset cache so `AssetId::from_asset` is computed once per
+    /// distinct asset instead of once per balance entry.
+    seen_assets: HashSet<Asset>,
     start: Option<NaiveDate>,
     end: Option<NaiveDate>,
     granularity: Granularity,
@@ -74,18 +77,66 @@ impl ChangePointCollector {
         self
     }
 
+    fn record_held_asset(&mut self, asset: &Asset) {
+        if !self.seen_assets.contains(asset) {
+            self.seen_assets.insert(asset.clone());
+            self.held_assets.insert(AssetId::from_asset(asset));
+        }
+    }
+
     /// Add a balance change point.
     pub fn add_balance_change(&mut self, timestamp: DateTime<Utc>, account_id: Id, asset: Asset) {
         // Track that this asset was held. A price outside the window can still
         // be the last one before it, so this is independent of the range.
-        self.held_assets.insert(AssetId::from_asset(&asset));
+        self.record_held_asset(&asset);
 
         self.add_trigger(timestamp, || ChangeTrigger::Balance { account_id, asset });
+    }
+
+    /// Like [`Self::add_balance_change`], avoiding cloning `account_id` and
+    /// `asset` unless the point survives date-range and granularity filtering.
+    fn add_balance_change_ref(
+        &mut self,
+        timestamp: DateTime<Utc>,
+        account_id: &Id,
+        asset: &Asset,
+        track_held: bool,
+    ) {
+        if track_held {
+            self.record_held_asset(asset);
+        }
+
+        self.add_trigger(timestamp, || ChangeTrigger::Balance {
+            account_id: account_id.clone(),
+            asset: asset.clone(),
+        });
+    }
+
+    /// Whether `timestamp` would be recorded (not filtered out by date range
+    /// and not losing to an already-kept point in its bucket).
+    fn would_record(&mut self, timestamp: DateTime<Utc>) -> bool {
+        let Some(bucket) = self.classify(timestamp) else {
+            return false;
+        };
+        match self.points.get(&bucket) {
+            None => true,
+            Some(kept) => {
+                timestamp == kept.timestamp || wins_bucket(self.strategy, timestamp, kept.timestamp)
+            }
+        }
     }
 
     /// Add a price change point.
     pub fn add_price_change(&mut self, timestamp: DateTime<Utc>, asset_id: AssetId) {
         self.add_trigger(timestamp, || ChangeTrigger::Price { asset_id });
+    }
+
+    /// Like [`Self::add_price_change`], avoiding cloning `asset_id` unless the
+    /// point survives filtering.
+    fn add_price_change_ref(&mut self, timestamp: DateTime<Utc>, asset_id: &AssetId) {
+        self.add_trigger(timestamp, || ChangeTrigger::Price {
+            asset_id: asset_id.clone(),
+        });
     }
 
     /// Add an FX rate change point.
@@ -382,11 +433,18 @@ pub async fn collect_change_points(
     for account in selected_accounts(storage, options).await? {
         let snapshots = storage.get_balance_snapshots(&account.id).await?;
         for snapshot in snapshots {
+            if snapshot.balances.is_empty() {
+                continue;
+            }
+            if !options.include_prices && !collector.would_record(snapshot.timestamp) {
+                continue;
+            }
             for balance in &snapshot.balances {
-                collector.add_balance_change(
+                collector.add_balance_change_ref(
                     snapshot.timestamp,
-                    account.id.clone(),
-                    balance.asset.clone(),
+                    &account.id,
+                    &balance.asset,
+                    options.include_prices,
                 );
             }
         }
@@ -400,7 +458,7 @@ pub async fn collect_change_points(
             // Prices are ordered by as-of date rather than strictly by
             // timestamp, so the range has to be checked per price.
             for price in market_data.all_prices_shared(&asset_id).await?.iter() {
-                collector.add_price_change(price_to_change_timestamp(price), asset_id.clone());
+                collector.add_price_change_ref(price_to_change_timestamp(price), &asset_id);
             }
         }
     }
@@ -434,10 +492,17 @@ pub async fn earliest_change_point(
         }
     };
 
+    let mut seen_assets: HashSet<Asset> = HashSet::new();
+
     for account in selected_accounts(storage, options).await? {
         for snapshot in storage.get_balance_snapshots(&account.id).await? {
-            for balance in &snapshot.balances {
-                held_assets.insert(AssetId::from_asset(&balance.asset));
+            if options.include_prices {
+                for balance in &snapshot.balances {
+                    if !seen_assets.contains(&balance.asset) {
+                        seen_assets.insert(balance.asset.clone());
+                        held_assets.insert(AssetId::from_asset(&balance.asset));
+                    }
+                }
             }
             if !snapshot.balances.is_empty() {
                 observe(snapshot.timestamp, &mut earliest);
