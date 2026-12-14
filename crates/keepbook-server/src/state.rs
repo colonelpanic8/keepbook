@@ -422,12 +422,16 @@ impl ApiState {
         )?;
         let connections = keepbook::app::list_connections(storage.as_ref()).await?;
         let accounts = keepbook::app::list_accounts(storage.as_ref()).await?;
-        let balances = keepbook::app::list_balances_with_store(
-            storage.as_ref(),
-            &effective_config,
-            state.market_data_store.clone(),
-        )
-        .await?;
+        let balances = if query.include_balances.unwrap_or(true) {
+            keepbook::app::list_balances_with_store(
+                storage.as_ref(),
+                &effective_config,
+                state.market_data_store.clone(),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
         let snapshot = keepbook::app::portfolio_snapshot_with_store(
             storage.clone(),
             &effective_config,

@@ -12,16 +12,29 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
+fn native_worker_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("keepbook-worker")
+                .build()
+                .map_err(|error| format!("Could not start background operation: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn run_native_blocking<T, F>(work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(work());
-    });
-    receiver
+    let runtime = native_worker_runtime()?;
+    runtime
+        .spawn_blocking(work)
         .await
         .map_err(|_| "Background operation stopped before returning a result.".to_string())?
 }
@@ -32,14 +45,11 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T, String>> + Send + 'static,
 {
-    run_native_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| format!("Could not start background operation: {error}"))
-            .and_then(|runtime| runtime.block_on(future))
-    })
-    .await
+    let runtime = native_worker_runtime()?;
+    runtime
+        .spawn(future)
+        .await
+        .map_err(|_| "Background operation stopped before returning a result.".to_string())?
 }
 
 pub(crate) async fn fetch_overview(overrides: FilterOverrides) -> Result<Overview, String> {
@@ -179,9 +189,9 @@ async fn remove_repository_impl(id: String) -> Result<RepositoryRegistry, String
 pub(crate) async fn fetch_overview_impl(overrides: FilterOverrides) -> Result<Overview, String> {
     let query = filter_override_query_string(overrides);
     let url = if query.is_empty() {
-        format!("{API_BASE}/api/overview")
+        format!("{API_BASE}/api/overview?include_balances=false")
     } else {
-        format!("{API_BASE}/api/overview?{query}")
+        format!("{API_BASE}/api/overview?include_balances=false&{query}")
     };
     let response = Request::get(&url)
         .send()
@@ -216,6 +226,7 @@ pub(crate) async fn fetch_overview_impl(overrides: FilterOverrides) -> Result<Ov
                 include_latent_capital_gains_tax: overrides.include_latent_capital_gains_tax,
                 account_portfolio_overrides,
                 include_history: false,
+                include_balances: Some(false),
             })
             .await
             .map_err(|error| format!("Could not load keepbook overview: {error:#}"))?;

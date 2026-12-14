@@ -370,6 +370,8 @@ pub struct OverviewQuery {
     pub account_portfolio_overrides: Option<String>,
     #[serde(default)]
     pub include_history: bool,
+    #[serde(default)]
+    pub include_balances: Option<bool>,
 }
 
 fn default_repository_branch() -> String {
