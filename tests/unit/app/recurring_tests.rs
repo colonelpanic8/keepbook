@@ -503,3 +503,86 @@ async fn reviewed_output_flattens_candidate_fields() -> Result<()> {
     assert_eq!(decoded.candidate.transactions.len(), 4);
     Ok(())
 }
+
+#[test]
+fn bounded_cluster_threshold_matches_unbounded_levenshtein() {
+    fn full_levenshtein(left: &str, right: &str) -> usize {
+        let right_chars: Vec<char> = right.chars().collect();
+        let mut costs: Vec<usize> = (0..=right_chars.len()).collect();
+        for (i, lc) in left.chars().enumerate() {
+            let mut prev = costs[0];
+            costs[0] = i + 1;
+            for (j, rc) in right_chars.iter().enumerate() {
+                let curr = costs[j + 1];
+                costs[j + 1] = if lc == *rc {
+                    prev
+                } else {
+                    1 + prev.min(curr).min(costs[j])
+                };
+                prev = curr;
+            }
+        }
+        *costs.last().unwrap_or(&0)
+    }
+
+    let samples = [
+        ("spotify", "spotify"),
+        ("spotify usa", "spotifyusa"),
+        ("netflix subscription", "netflixsubscription"),
+        ("netflix subscrption", "netflixsubscrption"),
+        ("netflix subscrptn", "netflixsubscrptn"),
+        ("netflixx subscription", "netflixxsubscription"),
+        ("amazon prime video", "amazonprimevideo"),
+        ("amazon prime", "amazonprime"),
+        ("café latte monthly", "cafélattemonthly"),
+        ("cafe latte monthly", "cafelattemonthly"),
+        ("abc", "abd"),
+        ("abcd", "abce"),
+        ("abcdefghijkl", "abcdefghijkx"),
+        ("abcdefghijkl", "abcdefghijxx"),
+        ("abcdefghijk", "abcdefghijx"),
+        ("short", "completely different merchant name"),
+        ("", ""),
+    ];
+
+    let entries: Vec<NameClusterEntry> = samples
+        .iter()
+        .map(|(norm, compact)| NameClusterEntry {
+            normalized_name: (*norm).to_string(),
+            compact_name: (*compact).to_string(),
+            compact_chars: compact.chars().collect(),
+        })
+        .collect();
+
+    let mut costs = Vec::new();
+    for a in &entries {
+        for b in &entries {
+            let expected =
+                if a.normalized_name == b.normalized_name || a.compact_name == b.compact_name {
+                    true
+                } else if a.compact_name.len().min(b.compact_name.len()) >= 5
+                    && (a.compact_name.contains(&b.compact_name)
+                        || b.compact_name.contains(&a.compact_name))
+                {
+                    true
+                } else {
+                    let max_len = a.compact_chars.len().max(b.compact_chars.len());
+                    let edit_score = if max_len == 0 {
+                        1.0
+                    } else {
+                        1.0 - (full_levenshtein(&a.compact_name, &b.compact_name) as f64
+                            / max_len as f64)
+                    };
+                    edit_score * 0.90 >= 0.82
+                };
+
+            assert_eq!(
+                names_meet_cluster_threshold(a, b, &mut costs),
+                expected,
+                "mismatch for {:?} vs {:?}",
+                a.compact_name,
+                b.compact_name
+            );
+        }
+    }
+}

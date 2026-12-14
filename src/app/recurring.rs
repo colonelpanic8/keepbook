@@ -33,7 +33,6 @@ struct CandidateTransaction {
     display_name: String,
     normalized_name: String,
     compact_name: String,
-    tokens: HashSet<String>,
     amount: Decimal,
     amount_abs: Decimal,
     amount_raw: String,
@@ -283,10 +282,6 @@ fn transaction_candidates(
             continue;
         }
         let compact_name = normalized_name.replace(' ', "");
-        let tokens = normalized_name
-            .split_whitespace()
-            .map(|token| token.to_string())
-            .collect::<HashSet<_>>();
         let direction = if amount.is_sign_negative() {
             "outflow"
         } else {
@@ -303,7 +298,6 @@ fn transaction_candidates(
             display_name,
             normalized_name,
             compact_name,
-            tokens,
             amount_abs: amount.abs(),
             amount,
             amount_raw: tx.amount,
@@ -338,9 +332,16 @@ fn evaluate_recurring_candidates(
     evaluations
 }
 
+struct NameClusterEntry {
+    normalized_name: String,
+    compact_name: String,
+    compact_chars: Vec<char>,
+}
+
 fn cluster_by_similar_name(transactions: &[CandidateTransaction]) -> Vec<Vec<usize>> {
-    let mut name_entries: Vec<(String, String, String, &'static str, HashSet<String>)> = Vec::new();
+    let mut name_entries: Vec<NameClusterEntry> = Vec::new();
     let mut name_to_index = HashMap::new();
+    let mut buckets: HashMap<(String, &'static str), Vec<usize>> = HashMap::new();
 
     for tx in transactions {
         let key = (
@@ -354,23 +355,29 @@ fn cluster_by_similar_name(transactions: &[CandidateTransaction]) -> Vec<Vec<usi
         }
         let idx = name_entries.len();
         name_to_index.insert(key, idx);
-        name_entries.push((
-            tx.normalized_name.clone(),
-            tx.compact_name.clone(),
-            tx.asset_key.clone(),
-            tx.direction,
-            tx.tokens.clone(),
-        ));
+        buckets
+            .entry((tx.asset_key.clone(), tx.direction))
+            .or_default()
+            .push(idx);
+        name_entries.push(NameClusterEntry {
+            normalized_name: tx.normalized_name.clone(),
+            compact_chars: tx.compact_name.chars().collect(),
+            compact_name: tx.compact_name.clone(),
+        });
     }
 
     let mut uf = UnionFind::new(name_entries.len());
-    for i in 0..name_entries.len() {
-        for j in (i + 1)..name_entries.len() {
-            if name_entries[i].2 != name_entries[j].2 || name_entries[i].3 != name_entries[j].3 {
-                continue;
-            }
-            if name_similarity(&name_entries[i], &name_entries[j]) >= 0.82 {
-                uf.union(i, j);
+    let mut costs = Vec::new();
+    for indices in buckets.values() {
+        for pos_i in 0..indices.len() {
+            let i = indices[pos_i];
+            for &j in &indices[(pos_i + 1)..] {
+                if uf.find(i) == uf.find(j) {
+                    continue;
+                }
+                if names_meet_cluster_threshold(&name_entries[i], &name_entries[j], &mut costs) {
+                    uf.union(i, j);
+                }
             }
         }
     }
@@ -846,62 +853,118 @@ fn keep_name_token(token: &str) -> bool {
     !NAME_STOP_WORDS.contains(&token)
 }
 
-fn name_similarity(
-    left: &(String, String, String, &'static str, HashSet<String>),
-    right: &(String, String, String, &'static str, HashSet<String>),
-) -> f64 {
-    if left.0 == right.0 {
-        return 1.0;
-    }
-    if left.1 == right.1 {
-        return 0.96;
-    }
-    let shorter_len = left.1.len().min(right.1.len());
-    if shorter_len >= 5 && (left.1.contains(&right.1) || right.1.contains(&left.1)) {
-        return 0.88;
-    }
-    let token_score = token_jaccard(&left.4, &right.4);
-    let edit_score = edit_similarity(&left.1, &right.1);
-    (token_score * 0.60).max(edit_score * 0.90)
-}
+const CLUSTER_SIMILARITY_THRESHOLD: f64 = 0.82;
+const EDIT_SIMILARITY_WEIGHT: f64 = 0.90;
 
-fn token_jaccard(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
-    if left.is_empty() || right.is_empty() {
-        return 0.0;
+/// Equivalent to `name_similarity(left, right) >= 0.82`, pruning pairs that
+/// cannot meet the edit-similarity threshold before running banded Levenshtein.
+///
+/// Note that the token Jaccard term (`token_score * 0.60`) is bounded above by
+/// `0.60 < 0.82` and can never satisfy the clustering threshold on its own.
+fn names_meet_cluster_threshold(
+    left: &NameClusterEntry,
+    right: &NameClusterEntry,
+    costs: &mut Vec<usize>,
+) -> bool {
+    if left.normalized_name == right.normalized_name {
+        return true;
     }
-    let intersection = left.intersection(right).count();
-    let union = left.union(right).count();
-    intersection as f64 / union as f64
-}
+    if left.compact_name == right.compact_name {
+        return true;
+    }
+    let shorter_len = left.compact_name.len().min(right.compact_name.len());
+    if shorter_len >= 5
+        && (left.compact_name.contains(&right.compact_name)
+            || right.compact_name.contains(&left.compact_name))
+    {
+        return true;
+    }
 
-fn edit_similarity(left: &str, right: &str) -> f64 {
-    let max_len = left.chars().count().max(right.chars().count());
+    let left_len = left.compact_chars.len();
+    let right_len = right.compact_chars.len();
+    let max_len = left_len.max(right_len);
     if max_len == 0 {
-        return 1.0;
+        return true;
     }
-    let distance = levenshtein(left, right);
-    1.0 - (distance as f64 / max_len as f64)
+
+    // Use ceil() as a conservative integer bound for early exit, then verify
+    // the exact floating-point inequality so boundary rounding cannot diverge.
+    let max_dist = ((1.0 - CLUSTER_SIMILARITY_THRESHOLD / EDIT_SIMILARITY_WEIGHT) * max_len as f64)
+        .ceil() as usize;
+    if left_len.abs_diff(right_len) > max_dist {
+        return false;
+    }
+
+    let Some(distance) =
+        bounded_levenshtein_chars(&left.compact_chars, &right.compact_chars, max_dist, costs)
+    else {
+        return false;
+    };
+    let edit_score = 1.0 - (distance as f64 / max_len as f64);
+    edit_score * EDIT_SIMILARITY_WEIGHT >= CLUSTER_SIMILARITY_THRESHOLD
 }
 
-fn levenshtein(left: &str, right: &str) -> usize {
-    let right_chars = right.chars().collect::<Vec<_>>();
-    let mut costs = (0..=right_chars.len()).collect::<Vec<_>>();
+/// Banded Levenshtein distance with early exit once every cell in a row
+/// exceeds `max_dist`. Reuses `costs` across calls to avoid per-pair
+/// allocations.
+fn bounded_levenshtein_chars(
+    left: &[char],
+    right: &[char],
+    max_dist: usize,
+    costs: &mut Vec<usize>,
+) -> Option<usize> {
+    let m = left.len();
+    let n = right.len();
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
+    if m == 0 {
+        return Some(n);
+    }
+    if n == 0 {
+        return Some(m);
+    }
 
-    for (i, left_char) in left.chars().enumerate() {
-        let mut previous = costs[0];
-        costs[0] = i + 1;
-        for (j, right_char) in right_chars.iter().enumerate() {
-            let current = costs[j + 1];
-            costs[j + 1] = if left_char == *right_char {
-                previous
+    let sentinel = max_dist + 1;
+    costs.clear();
+    costs.reserve(n + 1);
+    let init_end = max_dist.min(n);
+    for j in 0..=init_end {
+        costs.push(j);
+    }
+    costs.resize(n + 1, sentinel);
+
+    for (idx, &left_char) in left.iter().enumerate() {
+        let i = idx + 1;
+        let col_start = i.saturating_sub(max_dist).max(1);
+        let col_end = (i + max_dist).min(n);
+
+        let mut prev_diag = costs[col_start - 1];
+        costs[col_start - 1] = if col_start == 1 { i } else { sentinel };
+
+        let mut row_min = sentinel;
+        for j in col_start..=col_end {
+            let up = costs[j];
+            let left_val = costs[j - 1];
+            let new_val = if left_char == right[j - 1] {
+                prev_diag
             } else {
-                1 + previous.min(current).min(costs[j])
+                1 + prev_diag.min(up).min(left_val)
             };
-            previous = current;
+            prev_diag = up;
+            costs[j] = new_val;
+            if new_val < row_min {
+                row_min = new_val;
+            }
+        }
+
+        if row_min > max_dist {
+            return None;
         }
     }
 
-    *costs.last().unwrap_or(&0)
+    let distance = costs[n];
+    (distance <= max_dist).then_some(distance)
 }
 
 fn decimal_string(value: Decimal) -> String {
