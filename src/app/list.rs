@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{NaiveDate, Utc};
@@ -9,7 +10,10 @@ use rust_decimal::Decimal;
 
 use crate::config::{DisplayConfig, ResolvedConfig};
 use crate::format::{currency_symbol, format_base_currency_display};
-use crate::market_data::{MarketDataServiceBuilder, PriceSourceRegistry};
+use crate::market_data::{
+    JsonlMarketDataStore, MarketDataServiceBuilder, MarketDataStore, PriceSourceRegistry,
+    ReadThroughMarketDataStore,
+};
 use crate::models::{Asset, Id, TransactionAnnotation, TransactionStatus};
 use crate::portfolio::PortfolioSnapshot;
 use crate::storage::Storage;
@@ -246,8 +250,20 @@ pub async fn list_balances(
     storage: &dyn Storage,
     config: &ResolvedConfig,
 ) -> Result<Vec<BalanceOutput>> {
-    let market_data = MarketDataServiceBuilder::for_data_dir(&config.data_dir)
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    list_balances_with_store(storage, config, store).await
+}
+
+pub async fn list_balances_with_store(
+    storage: &dyn Storage,
+    config: &ResolvedConfig,
+    market_data_store: Arc<dyn MarketDataStore>,
+) -> Result<Vec<BalanceOutput>> {
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(ReadThroughMarketDataStore::new(market_data_store));
+    let market_data = MarketDataServiceBuilder::new(store, config.data_dir.clone())
         .with_quote_staleness(config.refresh.price_staleness)
+        .offline_only()
         .build()
         .await;
 

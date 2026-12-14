@@ -13,6 +13,7 @@ use keepbook::app::ReviewedRecurringTransactionOutput;
 use keepbook::config::ResolvedConfig;
 use keepbook::credentials::CredentialStore;
 use keepbook::format::currency_symbol;
+use keepbook::market_data::{JsonlMarketDataStore, MarketDataStore};
 use keepbook::models::{
     Account, AccountConfig, Asset, BalanceSnapshot, Connection, ConnectionConfig, Id,
     ProposedTransactionEdit, RecurringTransactionReview, Transaction, TransactionAnnotationPatch,
@@ -53,6 +54,7 @@ struct ApiStateInner {
     config_path: PathBuf,
     config: ResolvedConfig,
     storage: Arc<dyn Storage>,
+    market_data_store: Arc<dyn MarketDataStore>,
 }
 
 #[derive(Clone)]
@@ -60,6 +62,7 @@ struct ApiSnapshot {
     config_path: PathBuf,
     config: ResolvedConfig,
     storage: Arc<dyn Storage>,
+    market_data_store: Arc<dyn MarketDataStore>,
 }
 
 struct AccountConfigOverrideStorage {
@@ -232,12 +235,15 @@ impl ApiState {
         let config = load_api_config(&config_path)
             .with_context(|| format!("failed to load config from {}", config_path.display()))?;
         let storage = Arc::new(JsonFileStorage::new(&config.data_dir));
+        let market_data_store: Arc<dyn MarketDataStore> =
+            Arc::new(JsonlMarketDataStore::new(&config.data_dir));
 
         Ok(Self {
             inner: Arc::new(RwLock::new(ApiStateInner {
                 config_path,
                 config,
                 storage,
+                market_data_store,
             })),
         })
     }
@@ -248,6 +254,7 @@ impl ApiState {
             config_path: inner.config_path.clone(),
             config: inner.config.clone(),
             storage: inner.storage.clone(),
+            market_data_store: inner.market_data_store.clone(),
         }
     }
 
@@ -257,6 +264,7 @@ impl ApiState {
             config_path: inner.config_path.clone(),
             config: inner.config.clone(),
             storage: inner.storage.clone(),
+            market_data_store: inner.market_data_store.clone(),
         }
     }
 
@@ -268,9 +276,12 @@ impl ApiState {
         let config = load_api_config(&config_path)
             .with_context(|| format!("failed to reload config from {}", config_path.display()))?;
         let storage = Arc::new(JsonFileStorage::new(&config.data_dir));
+        let market_data_store: Arc<dyn MarketDataStore> =
+            Arc::new(JsonlMarketDataStore::new(&config.data_dir));
         let mut inner = self.inner.write().await;
         inner.config = config;
         inner.storage = storage;
+        inner.market_data_store = market_data_store;
         Ok(())
     }
 
@@ -279,10 +290,13 @@ impl ApiState {
         let config = load_api_config(&config_path)
             .with_context(|| format!("failed to load config from {}", config_path.display()))?;
         let storage = Arc::new(JsonFileStorage::new(&config.data_dir));
+        let market_data_store: Arc<dyn MarketDataStore> =
+            Arc::new(JsonlMarketDataStore::new(&config.data_dir));
         let mut inner = self.inner.write().await;
         inner.config_path = config_path;
         inner.config = config;
         inner.storage = storage;
+        inner.market_data_store = market_data_store;
         Ok(())
     }
 
@@ -294,9 +308,12 @@ impl ApiState {
         let config = load_api_config(&config_path)
             .with_context(|| format!("failed to reload config from {}", config_path.display()))?;
         let storage = Arc::new(JsonFileStorage::new(&config.data_dir));
+        let market_data_store: Arc<dyn MarketDataStore> =
+            Arc::new(JsonlMarketDataStore::new(&config.data_dir));
         let mut inner = self.inner.blocking_write();
         inner.config = config;
         inner.storage = storage;
+        inner.market_data_store = market_data_store;
         Ok(())
     }
 
@@ -405,8 +422,13 @@ impl ApiState {
         )?;
         let connections = keepbook::app::list_connections(storage.as_ref()).await?;
         let accounts = keepbook::app::list_accounts(storage.as_ref()).await?;
-        let balances = keepbook::app::list_balances(storage.as_ref(), &effective_config).await?;
-        let snapshot = keepbook::app::portfolio_snapshot(
+        let balances = keepbook::app::list_balances_with_store(
+            storage.as_ref(),
+            &effective_config,
+            state.market_data_store.clone(),
+        )
+        .await?;
+        let snapshot = keepbook::app::portfolio_snapshot_with_store(
             storage.clone(),
             &effective_config,
             keepbook::app::PortfolioSnapshotRequest {
@@ -414,6 +436,7 @@ impl ApiState {
                 offline: true,
                 ..Default::default()
             },
+            state.market_data_store.clone(),
         )
         .await?;
         let history = if query.include_history {
@@ -426,7 +449,7 @@ impl ApiState {
                 .include_prices
                 .unwrap_or(effective_config.history.include_prices);
             Some(json_value(
-                keepbook::app::portfolio_history(
+                keepbook::app::portfolio_history_with_store(
                     storage.clone(),
                     &effective_config,
                     None,
@@ -435,6 +458,7 @@ impl ApiState {
                     history_granularity,
                     include_prices,
                     false,
+                    state.market_data_store.clone(),
                 )
                 .await?,
             )?)
@@ -466,7 +490,7 @@ impl ApiState {
 
     pub async fn tray_snapshot(&self) -> Result<TraySnapshotOutput> {
         let state = self.snapshot().await;
-        let portfolio_result = keepbook::app::portfolio_snapshot(
+        let portfolio_result = keepbook::app::portfolio_snapshot_with_store(
             state.storage.clone(),
             &state.config,
             keepbook::app::PortfolioSnapshotRequest {
@@ -474,6 +498,7 @@ impl ApiState {
                 offline: true,
                 ..Default::default()
             },
+            state.market_data_store.clone(),
         )
         .await;
 
@@ -493,8 +518,18 @@ impl ApiState {
                 vec![format!("Portfolio unavailable: {err}")],
             ),
         };
-        let history_lines = tray_history_lines(state.storage.clone(), &state.config).await;
-        let spending_lines = tray_spending_lines(state.storage.clone(), &state.config).await;
+        let history_lines = tray_history_lines(
+            state.storage.clone(),
+            state.market_data_store.clone(),
+            &state.config,
+        )
+        .await;
+        let spending_lines = tray_spending_lines(
+            state.storage.clone(),
+            state.market_data_store.clone(),
+            &state.config,
+        )
+        .await;
         let transaction_lines = tray_transaction_lines(state.storage, &state.config).await;
 
         Ok(TraySnapshotOutput {
@@ -519,7 +554,14 @@ impl ApiState {
 
     pub async fn balances(&self) -> Result<serde_json::Value> {
         let state = self.snapshot().await;
-        json_value(keepbook::app::list_balances(state.storage.as_ref(), &state.config).await?)
+        json_value(
+            keepbook::app::list_balances_with_store(
+                state.storage.as_ref(),
+                &state.config,
+                state.market_data_store.clone(),
+            )
+            .await?,
+        )
     }
 
     pub async fn transactions(&self, query: TransactionQuery) -> Result<serde_json::Value> {
@@ -581,7 +623,7 @@ impl ApiState {
     pub async fn spending(&self, query: SpendingQuery) -> Result<serde_json::Value> {
         let state = self.snapshot().await;
         json_value(
-            keepbook::app::spending_report(
+            keepbook::app::spending_report_with_store(
                 state.storage.as_ref(),
                 &state.config,
                 keepbook::app::SpendingReportOptions {
@@ -607,6 +649,7 @@ impl ApiState {
                     include_noncurrency: query.include_noncurrency,
                     include_empty: query.include_empty,
                 },
+                state.market_data_store.clone(),
             )
             .await?,
         )
@@ -746,7 +789,7 @@ impl ApiState {
         .await?;
         let output = match selection {
             keepbook::app::PortfolioHistorySelection::Portfolio => {
-                keepbook::app::portfolio_history(
+                keepbook::app::portfolio_history_with_store(
                     storage.clone(),
                     &effective_config,
                     query.currency,
@@ -755,11 +798,12 @@ impl ApiState {
                     granularity,
                     include_prices,
                     include_current,
+                    state.market_data_store.clone(),
                 )
                 .await?
             }
             keepbook::app::PortfolioHistorySelection::Accounts(account_ids) => {
-                keepbook::app::portfolio_history_for_accounts(
+                keepbook::app::portfolio_history_for_accounts_with_store(
                     storage.clone(),
                     &effective_config,
                     query.currency,
@@ -769,11 +813,12 @@ impl ApiState {
                     include_prices,
                     include_current,
                     account_ids,
+                    state.market_data_store.clone(),
                 )
                 .await?
             }
             keepbook::app::PortfolioHistorySelection::LatentCapitalGainsTax => {
-                keepbook::app::latent_capital_gains_tax_history(
+                keepbook::app::latent_capital_gains_tax_history_with_store(
                     storage.clone(),
                     &effective_config,
                     query.currency,
@@ -782,6 +827,7 @@ impl ApiState {
                     granularity,
                     include_prices,
                     include_current,
+                    state.market_data_store.clone(),
                 )
                 .await?
             }
@@ -798,11 +844,12 @@ impl ApiState {
             state.storage.clone(),
             &query.account_portfolio_overrides,
         )?;
-        keepbook::app::portfolio_assets(
+        keepbook::app::portfolio_assets_with_store(
             storage,
             &state.config,
             query.date,
             query.include_amount_changes,
+            state.market_data_store.clone(),
         )
         .await
     }
@@ -826,7 +873,7 @@ impl ApiState {
             .unwrap_or(effective_config.history.include_prices);
         let include_current = query.include_current.unwrap_or(false);
         json_value(
-            keepbook::app::portfolio_stacked_history(
+            keepbook::app::portfolio_stacked_history_with_store(
                 storage,
                 &effective_config,
                 query.currency,
@@ -835,6 +882,7 @@ impl ApiState {
                 granularity,
                 include_prices,
                 include_current,
+                state.market_data_store.clone(),
             )
             .await?,
         )
@@ -1106,13 +1154,18 @@ fn last_n_days_range(days: u32) -> (chrono::NaiveDate, chrono::NaiveDate) {
     (start, end)
 }
 
-async fn tray_history_lines(storage: Arc<dyn Storage>, config: &ResolvedConfig) -> Vec<String> {
-    match keepbook::app::portfolio_recent_history(
+async fn tray_history_lines(
+    storage: Arc<dyn Storage>,
+    market_data_store: Arc<dyn MarketDataStore>,
+    config: &ResolvedConfig,
+) -> Vec<String> {
+    match keepbook::app::portfolio_recent_history_with_store(
         storage,
         config,
         None,
         true,
         Local::now().date_naive(),
+        market_data_store,
     )
     .await
     {
@@ -1145,6 +1198,7 @@ async fn tray_history_lines(storage: Arc<dyn Storage>, config: &ResolvedConfig) 
 
 async fn tray_spending_line_for_days(
     storage: &Arc<dyn Storage>,
+    market_data_store: &Arc<dyn MarketDataStore>,
     config: &ResolvedConfig,
     days: u32,
 ) -> String {
@@ -1170,7 +1224,14 @@ async fn tray_spending_line_for_days(
         include_empty: false,
     };
 
-    match keepbook::app::spending_report(storage.as_ref(), config, opts).await {
+    match keepbook::app::spending_report_with_store(
+        storage.as_ref(),
+        config,
+        opts,
+        market_data_store.clone(),
+    )
+    .await
+    {
         Ok(report) => {
             let value = format_tray_currency(&report.total, &report.currency, &config.display);
             let tx_label = if report.transaction_count == 1 {
@@ -1187,11 +1248,15 @@ async fn tray_spending_line_for_days(
     }
 }
 
-async fn tray_spending_lines(storage: Arc<dyn Storage>, config: &ResolvedConfig) -> Vec<String> {
+async fn tray_spending_lines(
+    storage: Arc<dyn Storage>,
+    market_data_store: Arc<dyn MarketDataStore>,
+    config: &ResolvedConfig,
+) -> Vec<String> {
     let windows = normalize_spending_windows_days(&config.tray.spending_windows_days);
     let mut lines = Vec::with_capacity(windows.len().max(1));
     for days in windows {
-        lines.push(tray_spending_line_for_days(&storage, config, days).await);
+        lines.push(tray_spending_line_for_days(&storage, &market_data_store, config, days).await);
     }
     if lines.is_empty() {
         lines.push("No spending windows configured".to_string());

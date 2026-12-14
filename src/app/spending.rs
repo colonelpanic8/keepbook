@@ -424,10 +424,9 @@ fn build_bucket_intervals(
 }
 
 fn bucket_start_from_intervals(date: NaiveDate, intervals: &[BucketInterval]) -> Option<NaiveDate> {
-    intervals
-        .iter()
-        .find(|interval| date >= interval.start && date <= interval.end)
-        .map(|interval| interval.start)
+    let idx = intervals.partition_point(|interval| interval.end < date);
+    let interval = intervals.get(idx)?;
+    (date >= interval.start && date <= interval.end).then_some(interval.start)
 }
 
 fn clamp_date(date: NaiveDate, min: NaiveDate, max: NaiveDate) -> NaiveDate {
@@ -602,7 +601,7 @@ pub async fn spending_report(
     .await
 }
 
-async fn spending_report_with_store(
+pub async fn spending_report_with_store(
     storage: &dyn Storage,
     config: &ResolvedConfig,
     opts: SpendingReportOptions,
@@ -669,6 +668,8 @@ async fn spending_report_with_store(
         };
 
     // Setup market data service (store-only).
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(crate::market_data::ReadThroughMarketDataStore::new(store));
     let market_data = MarketDataServiceBuilder::new(store, config.data_dir.clone())
         .with_quote_staleness(config.refresh.price_staleness)
         .with_lookback_days(opts.lookback_days)
@@ -735,7 +736,6 @@ async fn spending_report_with_store(
         }
 
         for tx in transactions {
-            let status = format!("{:?}", tx.status).to_lowercase();
             if !include_status(tx.status, status_filter) {
                 continue;
             }
@@ -747,6 +747,13 @@ async fn spending_report_with_store(
             {
                 continue;
             }
+            let status = match tx.status {
+                TransactionStatus::Pending => "pending",
+                TransactionStatus::Posted => "posted",
+                TransactionStatus::Reversed => "reversed",
+                TransactionStatus::Canceled => "canceled",
+                TransactionStatus::Failed => "failed",
+            };
             if ignore_matcher.is_match(&TransactionIgnoreInput {
                 account_id: account.id.as_str(),
                 account_name: &account.name,
@@ -754,7 +761,7 @@ async fn spending_report_with_store(
                 connection_name,
                 synchronizer,
                 description: &tx.description,
-                status: &status,
+                status,
                 amount: &tx.amount,
             }) {
                 continue;

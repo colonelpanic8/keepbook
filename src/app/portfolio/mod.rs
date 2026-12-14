@@ -186,6 +186,16 @@ pub async fn portfolio_snapshot(
     config: &ResolvedConfig,
     request: PortfolioSnapshotRequest,
 ) -> Result<crate::portfolio::PortfolioSnapshot> {
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    portfolio_snapshot_with_store(storage, config, request, store).await
+}
+
+pub async fn portfolio_snapshot_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    request: PortfolioSnapshotRequest,
+    market_data_store: Arc<dyn MarketDataStore>,
+) -> Result<crate::portfolio::PortfolioSnapshot> {
     let PortfolioSnapshotRequest {
         currency,
         date,
@@ -246,7 +256,8 @@ pub async fn portfolio_snapshot(
     };
 
     // Setup market data store
-    let store = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(ReadThroughMarketDataStore::new(market_data_store));
 
     // Check which connections need syncing based on staleness
     let connections = storage.list_connections().await?;
@@ -374,6 +385,17 @@ pub async fn portfolio_assets(
     date: Option<String>,
     include_amount_changes: bool,
 ) -> Result<AssetBreakdownOutput> {
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    portfolio_assets_with_store(storage, config, date, include_amount_changes, store).await
+}
+
+pub async fn portfolio_assets_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    date: Option<String>,
+    include_amount_changes: bool,
+    market_data_store: Arc<dyn MarketDataStore>,
+) -> Result<AssetBreakdownOutput> {
     let as_of_date = match date {
         Some(d) => NaiveDate::parse_from_str(&d, "%Y-%m-%d")
             .with_context(|| format!("Invalid date format: {d}"))?,
@@ -383,9 +405,8 @@ pub async fn portfolio_assets(
     let currency_decimals = config.display.currency_decimals;
 
     let storage: Arc<dyn Storage> = Arc::new(ReadThroughStorage::new(storage));
-    let store: Arc<dyn MarketDataStore> = Arc::new(ReadThroughMarketDataStore::new(Arc::new(
-        JsonlMarketDataStore::new(&config.data_dir),
-    )));
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(ReadThroughMarketDataStore::new(market_data_store));
     let market_data = Arc::new(configure_history_market_data(
         MarketDataServiceBuilder::new(store, config.data_dir.clone())
             .with_quote_staleness(config.refresh.price_staleness)
@@ -740,6 +761,7 @@ pub async fn portfolio_tax_impact(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn portfolio_history(
     storage: Arc<dyn Storage>,
     config: &ResolvedConfig,
@@ -749,6 +771,33 @@ pub async fn portfolio_history(
     granularity: String,
     include_prices: bool,
     include_current: bool,
+) -> Result<HistoryOutput> {
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    portfolio_history_with_store(
+        storage,
+        config,
+        currency,
+        start,
+        end,
+        granularity,
+        include_prices,
+        include_current,
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn portfolio_history_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    currency: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    granularity: String,
+    include_prices: bool,
+    include_current: bool,
+    market_data_store: Arc<dyn MarketDataStore>,
 ) -> Result<HistoryOutput> {
     portfolio_history_scoped(
         storage,
@@ -763,6 +812,7 @@ pub async fn portfolio_history(
         HistoryValueMode::Portfolio {
             include_latent_tax_adjustment: resolve_capital_gains_tax_rate(config, None)?.1,
         },
+        market_data_store,
     )
     .await
 }
@@ -779,6 +829,35 @@ pub async fn portfolio_history_for_accounts(
     include_current: bool,
     account_ids: Vec<Id>,
 ) -> Result<HistoryOutput> {
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    portfolio_history_for_accounts_with_store(
+        storage,
+        config,
+        currency,
+        start,
+        end,
+        granularity,
+        include_prices,
+        include_current,
+        account_ids,
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn portfolio_history_for_accounts_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    currency: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    granularity: String,
+    include_prices: bool,
+    include_current: bool,
+    account_ids: Vec<Id>,
+    market_data_store: Arc<dyn MarketDataStore>,
+) -> Result<HistoryOutput> {
     portfolio_history_scoped(
         storage,
         config,
@@ -792,6 +871,7 @@ pub async fn portfolio_history_for_accounts(
         HistoryValueMode::Portfolio {
             include_latent_tax_adjustment: false,
         },
+        market_data_store,
     )
     .await
 }
@@ -806,6 +886,33 @@ pub async fn portfolio_stacked_history(
     granularity: String,
     include_prices: bool,
     include_current: bool,
+) -> Result<StackedHistoryOutput> {
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    portfolio_stacked_history_with_store(
+        storage,
+        config,
+        currency,
+        start,
+        end,
+        granularity,
+        include_prices,
+        include_current,
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn portfolio_stacked_history_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    currency: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    granularity: String,
+    include_prices: bool,
+    include_current: bool,
+    market_data_store: Arc<dyn MarketDataStore>,
 ) -> Result<StackedHistoryOutput> {
     let today = Utc::now().date_naive();
     let start_date = start
@@ -834,9 +941,8 @@ pub async fn portfolio_stacked_history(
     // One history request values many points from the same accounts, balances,
     // and price histories. These read each of them once for the request and are
     // dropped with it.
-    let store: Arc<dyn MarketDataStore> = Arc::new(ReadThroughMarketDataStore::new(Arc::new(
-        JsonlMarketDataStore::new(&config.data_dir),
-    )));
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(ReadThroughMarketDataStore::new(market_data_store));
     let storage_arc: Arc<dyn Storage> = Arc::new(ReadThroughStorage::new(storage));
     let options = CollectOptions {
         account_ids: Vec::new(),
@@ -958,6 +1064,7 @@ pub async fn portfolio_stacked_history(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn latent_capital_gains_tax_history(
     storage: Arc<dyn Storage>,
     config: &ResolvedConfig,
@@ -967,6 +1074,33 @@ pub async fn latent_capital_gains_tax_history(
     granularity: String,
     include_prices: bool,
     include_current: bool,
+) -> Result<HistoryOutput> {
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    latent_capital_gains_tax_history_with_store(
+        storage,
+        config,
+        currency,
+        start,
+        end,
+        granularity,
+        include_prices,
+        include_current,
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn latent_capital_gains_tax_history_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    currency: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    granularity: String,
+    include_prices: bool,
+    include_current: bool,
+    market_data_store: Arc<dyn MarketDataStore>,
 ) -> Result<HistoryOutput> {
     portfolio_history_scoped(
         storage,
@@ -979,6 +1113,7 @@ pub async fn latent_capital_gains_tax_history(
         include_current,
         Vec::new(),
         HistoryValueMode::LatentCapitalGainsTax,
+        market_data_store,
     )
     .await
 }
@@ -995,6 +1130,7 @@ async fn portfolio_history_scoped(
     include_current: bool,
     account_ids: Vec<Id>,
     value_mode: HistoryValueMode,
+    market_data_store: Arc<dyn MarketDataStore>,
 ) -> Result<HistoryOutput> {
     // Parse date range
     let today = Utc::now().date_naive();
@@ -1024,9 +1160,8 @@ async fn portfolio_history_scoped(
 
     // Setup storage and market data store. These read each account, balance
     // log, and price history once for the whole request and are dropped with it.
-    let store: Arc<dyn MarketDataStore> = Arc::new(ReadThroughMarketDataStore::new(Arc::new(
-        JsonlMarketDataStore::new(&config.data_dir),
-    )));
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(ReadThroughMarketDataStore::new(market_data_store));
     let storage_arc: Arc<dyn Storage> = Arc::new(ReadThroughStorage::new(storage));
 
     // Collect change points already bounded to the requested window and
@@ -1200,9 +1335,28 @@ pub async fn portfolio_recent_history(
     include_prices: bool,
     anchor_date: NaiveDate,
 ) -> Result<Vec<HistoryPoint>> {
-    let store: Arc<dyn MarketDataStore> = Arc::new(ReadThroughMarketDataStore::new(Arc::new(
-        JsonlMarketDataStore::new(&config.data_dir),
-    )));
+    let store: Arc<dyn MarketDataStore> = Arc::new(JsonlMarketDataStore::new(&config.data_dir));
+    portfolio_recent_history_with_store(
+        storage,
+        config,
+        currency,
+        include_prices,
+        anchor_date,
+        store,
+    )
+    .await
+}
+
+pub async fn portfolio_recent_history_with_store(
+    storage: Arc<dyn Storage>,
+    config: &ResolvedConfig,
+    currency: Option<String>,
+    include_prices: bool,
+    anchor_date: NaiveDate,
+    market_data_store: Arc<dyn MarketDataStore>,
+) -> Result<Vec<HistoryPoint>> {
+    let store: Arc<dyn MarketDataStore> =
+        Arc::new(ReadThroughMarketDataStore::new(market_data_store));
     let storage_arc: Arc<dyn Storage> = Arc::new(ReadThroughStorage::new(storage));
 
     let options = CollectOptions {

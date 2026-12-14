@@ -26,8 +26,8 @@ pub use config::config_output;
 #[cfg(feature = "sync")]
 pub use import::import_schwab_transactions;
 pub use list::{
-    account_totals, list_accounts, list_all, list_balances, list_connections, list_price_sources,
-    list_transactions,
+    account_totals, list_accounts, list_all, list_balances, list_balances_with_store,
+    list_connections, list_price_sources, list_transactions,
 };
 pub use mutations::{
     add_account, add_account_with, add_connection, add_connection_with,
@@ -40,12 +40,16 @@ pub use mutations::{
 pub use portfolio::{
     default_portfolio_change_points_granularity, default_portfolio_history_granularity,
     default_portfolio_include_prices, fetch_historical_prices, fill_prices_at_date,
-    is_virtual_account_id, latent_capital_gains_tax_history, portfolio_assets,
+    is_virtual_account_id, latent_capital_gains_tax_history,
+    latent_capital_gains_tax_history_with_store, portfolio_assets, portfolio_assets_with_store,
     portfolio_change_points, portfolio_history, portfolio_history_for_accounts,
-    portfolio_recent_history, portfolio_snapshot, portfolio_stacked_history, portfolio_tax_impact,
-    resolve_portfolio_history_selection, PortfolioHistorySelection, PortfolioSnapshotRequest,
-    PortfolioTaxImpactRequest, PriceHistoryRequest, DEFAULT_PORTFOLIO_CHANGE_POINTS_GRANULARITY,
-    DEFAULT_PORTFOLIO_HISTORY_GRANULARITY, DEFAULT_PORTFOLIO_INCLUDE_PRICES,
+    portfolio_history_for_accounts_with_store, portfolio_history_with_store,
+    portfolio_recent_history, portfolio_recent_history_with_store, portfolio_snapshot,
+    portfolio_snapshot_with_store, portfolio_stacked_history, portfolio_stacked_history_with_store,
+    portfolio_tax_impact, resolve_portfolio_history_selection, PortfolioHistorySelection,
+    PortfolioSnapshotRequest, PortfolioTaxImpactRequest, PriceHistoryRequest,
+    DEFAULT_PORTFOLIO_CHANGE_POINTS_GRANULARITY, DEFAULT_PORTFOLIO_HISTORY_GRANULARITY,
+    DEFAULT_PORTFOLIO_INCLUDE_PRICES,
 };
 pub use preflight::{pull_before_price_refresh, run_preflight, PreflightOptions};
 pub use recurring::{
@@ -53,7 +57,7 @@ pub use recurring::{
     list_reviewed_recurring_transactions, reconcile_recurring_transaction_reviews,
     recurring_transaction_candidate_key, set_recurring_transaction_review,
 };
-pub use spending::{spending_report, SpendingReportOptions};
+pub use spending::{spending_report, spending_report_with_store, SpendingReportOptions};
 #[cfg(feature = "sync")]
 pub use sync::{
     chase_login, schwab_login, sync_all, sync_all_if_stale, sync_backfill_metadata,
