@@ -60,6 +60,7 @@ struct JsonFileStorageCache {
     account_configs: HashMap<Id, CachedRead<Option<AccountConfig>>>,
     balance_snapshots: HashMap<Id, CachedRead<Vec<BalanceSnapshot>>>,
     transactions: HashMap<Id, CachedRead<Vec<Transaction>>>,
+    deduped_transactions: HashMap<Id, CachedRead<Vec<Transaction>>>,
     transaction_annotations: HashMap<Id, CachedRead<Vec<TransactionAnnotationPatch>>>,
     proposed_transaction_edits: Option<CachedRead<Vec<ProposedTransactionEdit>>>,
     recurring_transaction_reviews: Option<CachedRead<Vec<RecurringTransactionReview>>>,
@@ -195,6 +196,41 @@ impl JsonFileStorage {
                 },
             );
         Ok(config)
+    }
+
+    async fn get_transactions_raw_with_key(
+        &self,
+        account_id: &Id,
+        path: &Path,
+        key: Option<FsCacheKey>,
+    ) -> Result<Vec<Transaction>> {
+        {
+            let cache = self.cache.lock().expect("storage cache poisoned");
+            if let Some(cached) = cache.transactions.get(account_id) {
+                if cached.key == key {
+                    return Ok(cached.value.clone());
+                }
+            }
+        }
+
+        let txns: Vec<Transaction> = self
+            .read_jsonl::<Transaction>(path)
+            .await?
+            .into_iter()
+            .map(Transaction::backfill_standardized_metadata)
+            .collect();
+        self.cache
+            .lock()
+            .expect("storage cache poisoned")
+            .transactions
+            .insert(
+                account_id.clone(),
+                CachedRead {
+                    key,
+                    value: txns.clone(),
+                },
+            );
+        Ok(txns)
     }
 
     fn balances_file(&self, account_id: &Id) -> Result<PathBuf> {
@@ -1073,40 +1109,40 @@ impl Storage for JsonFileStorage {
     }
 
     async fn get_transactions(&self, account_id: &Id) -> Result<Vec<Transaction>> {
-        let txns = self.get_transactions_raw(account_id).await?;
-        Ok(dedupe_transactions_last_write_wins(txns))
-    }
-
-    async fn get_transactions_raw(&self, account_id: &Id) -> Result<Vec<Transaction>> {
         let path = self.transactions_file(account_id)?;
         let key = Self::fs_cache_key(&path).await?;
         {
             let cache = self.cache.lock().expect("storage cache poisoned");
-            if let Some(cached) = cache.transactions.get(account_id) {
+            if let Some(cached) = cache.deduped_transactions.get(account_id) {
                 if cached.key == key {
                     return Ok(cached.value.clone());
                 }
             }
         }
 
-        let txns: Vec<Transaction> = self
-            .read_jsonl::<Transaction>(&path)
-            .await?
-            .into_iter()
-            .map(Transaction::backfill_standardized_metadata)
-            .collect();
+        let txns = self
+            .get_transactions_raw_with_key(account_id, &path, key.clone())
+            .await?;
+        let deduped = dedupe_transactions_last_write_wins(txns);
         self.cache
             .lock()
             .expect("storage cache poisoned")
-            .transactions
+            .deduped_transactions
             .insert(
                 account_id.clone(),
                 CachedRead {
                     key,
-                    value: txns.clone(),
+                    value: deduped.clone(),
                 },
             );
-        Ok(txns)
+        Ok(deduped)
+    }
+
+    async fn get_transactions_raw(&self, account_id: &Id) -> Result<Vec<Transaction>> {
+        let path = self.transactions_file(account_id)?;
+        let key = Self::fs_cache_key(&path).await?;
+        self.get_transactions_raw_with_key(account_id, &path, key)
+            .await
     }
 
     async fn append_transactions(&self, account_id: &Id, txns: &[Transaction]) -> Result<()> {

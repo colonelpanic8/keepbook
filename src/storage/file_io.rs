@@ -1,6 +1,6 @@
 //! Cooperating writers lock a stable sidecar; replacements never truncate live files.
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -169,18 +169,22 @@ pub(crate) async fn append_jsonl<T: Serialize>(path: &Path, items: &[T]) -> Resu
 }
 
 fn read_jsonl_sync<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err.into()),
     };
     locking::shared(&file)?;
+    let mut content = String::new();
+    if let Ok(meta) = file.metadata() {
+        content.reserve(meta.len() as usize);
+    }
+    file.read_to_string(&mut content)?;
     let mut items = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line?;
+    for (index, line) in content.lines().enumerate() {
         if !line.trim().is_empty() {
             items.push(
-                serde_json::from_str(&line).with_context(|| {
+                serde_json::from_str(line).with_context(|| {
                     format!("Invalid JSONL at {}:{}", path.display(), index + 1)
                 })?,
             );

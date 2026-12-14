@@ -459,16 +459,19 @@ impl SyncOrchestrator {
             .save_with_clock(self.storage.as_ref(), self.clock.as_ref())
             .await?;
 
-        // 3. Store any prices the synchronizer provided
-        let mut stored_prices = 0;
-        for (_, account_balances) in &result.balances {
-            for sb in account_balances.balances() {
-                if let Some(price) = &sb.price {
-                    self.market_data.store_price(price).await?;
-                    stored_prices += 1;
-                }
-            }
-        }
+        // 3. Store any prices the synchronizer provided in a single batch
+        let sync_prices: Vec<_> = result
+            .balances
+            .iter()
+            .flat_map(|(_, account_balances)| {
+                account_balances
+                    .balances()
+                    .iter()
+                    .filter_map(|sb| sb.price.clone())
+            })
+            .collect();
+        let stored_prices = sync_prices.len();
+        self.market_data.store_prices(&sync_prices).await?;
 
         // 4. Collect assets that need prices
         let assets: HashSet<Asset> = result

@@ -617,24 +617,60 @@ impl MarketDataService {
 
     /// Store a price point directly (e.g., from a synchronizer).
     pub async fn store_price(&self, price: &PricePoint) -> Result<()> {
-        // Be idempotent: don't append duplicates (JsonlMarketDataStore is append-only).
-        if let Some(existing) = self
-            .store
-            .get_price(&price.asset_id, price.as_of_date, price.kind)
-            .await?
-        {
-            if existing.timestamp >= price.timestamp {
-                debug!(
-                    asset_id = %price.asset_id,
-                    date = %price.as_of_date,
-                    kind = ?price.kind,
-                    "skipping store_price: existing price is newer-or-equal"
-                );
-                return Ok(());
-            }
+        self.store_prices(std::slice::from_ref(price)).await
+    }
+
+    /// Store multiple price points in one batched write while skipping entries
+    /// whose `(asset_id, as_of_date, kind)` already has a newer-or-equal
+    /// timestamp in the store or earlier in the batch.
+    pub async fn store_prices(&self, prices: &[PricePoint]) -> Result<()> {
+        if prices.is_empty() {
+            return Ok(());
         }
 
-        self.store.put_prices(std::slice::from_ref(price)).await
+        let mut latest_seen: std::collections::HashMap<
+            (AssetId, NaiveDate, super::PriceKind),
+            DateTime<Utc>,
+        > = std::collections::HashMap::with_capacity(prices.len());
+        let mut to_store = Vec::with_capacity(prices.len());
+
+        for price in prices {
+            let key = (price.asset_id.clone(), price.as_of_date, price.kind);
+            if let Some(&seen_ts) = latest_seen.get(&key) {
+                if seen_ts >= price.timestamp {
+                    debug!(
+                        asset_id = %price.asset_id,
+                        date = %price.as_of_date,
+                        kind = ?price.kind,
+                        "skipping store_prices entry: earlier batch price is newer-or-equal"
+                    );
+                    continue;
+                }
+            } else if let Some(existing) = self
+                .store
+                .get_price(&price.asset_id, price.as_of_date, price.kind)
+                .await?
+            {
+                if existing.timestamp >= price.timestamp {
+                    debug!(
+                        asset_id = %price.asset_id,
+                        date = %price.as_of_date,
+                        kind = ?price.kind,
+                        "skipping store_prices entry: existing price is newer-or-equal"
+                    );
+                    latest_seen.insert(key, existing.timestamp);
+                    continue;
+                }
+            }
+
+            latest_seen.insert(key, price.timestamp);
+            to_store.push(price.clone());
+        }
+
+        if !to_store.is_empty() {
+            self.store.put_prices(&to_store).await?;
+        }
+        Ok(())
     }
 
     fn has_price_sources(&self, asset: &Asset) -> bool {
