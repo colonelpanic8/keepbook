@@ -557,24 +557,23 @@ fn bounded_cluster_threshold_matches_unbounded_levenshtein() {
     let mut costs = Vec::new();
     for a in &entries {
         for b in &entries {
-            let expected =
-                if a.normalized_name == b.normalized_name || a.compact_name == b.compact_name {
-                    true
-                } else if a.compact_name.len().min(b.compact_name.len()) >= 5
+            let expected = if a.normalized_name == b.normalized_name
+                || a.compact_name == b.compact_name
+                || (a.compact_name.len().min(b.compact_name.len()) >= 5
                     && (a.compact_name.contains(&b.compact_name)
-                        || b.compact_name.contains(&a.compact_name))
-                {
-                    true
+                        || b.compact_name.contains(&a.compact_name)))
+            {
+                true
+            } else {
+                let max_len = a.compact_chars.len().max(b.compact_chars.len());
+                let edit_score = if max_len == 0 {
+                    1.0
                 } else {
-                    let max_len = a.compact_chars.len().max(b.compact_chars.len());
-                    let edit_score = if max_len == 0 {
-                        1.0
-                    } else {
-                        1.0 - (full_levenshtein(&a.compact_name, &b.compact_name) as f64
-                            / max_len as f64)
-                    };
-                    edit_score * 0.90 >= 0.82
+                    1.0 - (full_levenshtein(&a.compact_name, &b.compact_name) as f64
+                        / max_len as f64)
                 };
+                edit_score * 0.90 >= 0.82
+            };
 
             assert_eq!(
                 names_meet_cluster_threshold(a, b, &mut costs),
