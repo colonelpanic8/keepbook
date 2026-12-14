@@ -1,0 +1,2 @@
+* Changed: Portfolio history, asset breakdown, spending reports, and recurring detection run faster through cached market data and storage reads, binary-searched price and FX lookups, pre-indexed tag hierarchies, and bounded merchant clustering.
+* Changed: Desktop and server views reuse the market data store and background worker runtime across requests, and skip computing unused balance rows on overview loads.

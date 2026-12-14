@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.21.3 - 2026-12-14
+
+### Changed
+
+- Portfolio history, asset breakdown, spending reports, and recurring detection
+  run faster through cached market data and storage reads, binary-searched
+  price and FX lookups, pre-indexed tag hierarchies, and bounded merchant
+  clustering.
+- Desktop and server views reuse the market data store and background worker
+  runtime across requests, and skip computing unused balance rows on overview
+  loads.
+
 ## 0.21.2 - 2026-11-10
 
 ### Fixed
