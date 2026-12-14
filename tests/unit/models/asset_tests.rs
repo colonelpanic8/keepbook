@@ -165,3 +165,64 @@ fn prediction_market_identity_ignores_display_name() {
         Asset::polymarket_us("Some-Slug", ContractSide::No, Some("Named".into()))
     );
 }
+
+#[test]
+fn test_asset_eq_and_hash_agree_for_edge_cases() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let hash_of = |asset: &Asset| {
+        let mut hasher = DefaultHasher::new();
+        asset.hash(&mut hasher);
+        hasher.finish()
+    };
+
+    let equivalent_pairs = [
+        (Asset::currency(" 840 "), Asset::currency("usd")),
+        (
+            Asset::Equity {
+                ticker: "aapl".to_string(),
+                exchange: Some("   ".to_string()),
+            },
+            Asset::Equity {
+                ticker: " AAPL ".to_string(),
+                exchange: None,
+            },
+        ),
+        (
+            Asset::Crypto {
+                symbol: "eth".to_string(),
+                network: Some("".to_string()),
+            },
+            Asset::Crypto {
+                symbol: "ETH".to_string(),
+                network: None,
+            },
+        ),
+        (
+            Asset::ManualValue {
+                name: " Café Straße ".to_string(),
+                currency: "eur".to_string(),
+            },
+            Asset::ManualValue {
+                name: "café straße".to_string(),
+                currency: "EUR".to_string(),
+            },
+        ),
+        (
+            Asset::Equity {
+                ticker: "straße".to_string(),
+                exchange: None,
+            },
+            Asset::Equity {
+                ticker: "STRASSE".to_string(),
+                exchange: None,
+            },
+        ),
+    ];
+
+    for (left, right) in equivalent_pairs {
+        assert_eq!(left, right);
+        assert_eq!(hash_of(&left), hash_of(&right));
+    }
+}

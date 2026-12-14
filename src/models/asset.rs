@@ -160,6 +160,152 @@ fn normalize_currency_code(value: &str) -> String {
     }
 }
 
+fn currency_code_str(value: &str) -> &str {
+    match value.trim() {
+        "840" => "USD",
+        other => other,
+    }
+}
+
+fn trimmed_non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn eq_trimmed_upper(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.chars()
+            .flat_map(char::to_uppercase)
+            .eq(b.chars().flat_map(char::to_uppercase))
+    }
+}
+
+fn eq_trimmed_lower(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
+    }
+}
+
+fn eq_opt_trimmed_upper(a: &Option<String>, b: &Option<String>) -> bool {
+    match (trimmed_non_empty(a), trimmed_non_empty(b)) {
+        (Some(a), Some(b)) => eq_trimmed_upper(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn eq_opt_trimmed_lower(a: &Option<String>, b: &Option<String>) -> bool {
+    match (trimmed_non_empty(a), trimmed_non_empty(b)) {
+        (Some(a), Some(b)) => eq_trimmed_lower(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+struct StackHashBuf<'a, H: Hasher> {
+    state: &'a mut H,
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl<'a, H: Hasher> StackHashBuf<'a, H> {
+    fn new(state: &'a mut H) -> Self {
+        Self {
+            state,
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.len + bytes.len() > self.buf.len() {
+            self.flush();
+        }
+        if bytes.len() > self.buf.len() {
+            self.state.write(bytes);
+        } else {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            self.state.write(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl<H: Hasher> Drop for StackHashBuf<'_, H> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn hash_trimmed_upper<H: Hasher>(value: &str, state: &mut H) {
+    let trimmed = value.trim();
+    let mut writer = StackHashBuf::new(state);
+    if trimmed.is_ascii() {
+        for &b in trimmed.as_bytes() {
+            writer.push_bytes(&[b.to_ascii_uppercase()]);
+        }
+    } else {
+        let mut char_buf = [0u8; 4];
+        for ch in trimmed.chars().flat_map(char::to_uppercase) {
+            writer.push_bytes(ch.encode_utf8(&mut char_buf).as_bytes());
+        }
+    }
+    writer.push_bytes(&[0xff]);
+}
+
+fn hash_trimmed_lower<H: Hasher>(value: &str, state: &mut H) {
+    let trimmed = value.trim();
+    let mut writer = StackHashBuf::new(state);
+    if trimmed.is_ascii() {
+        for &b in trimmed.as_bytes() {
+            writer.push_bytes(&[b.to_ascii_lowercase()]);
+        }
+    } else {
+        let mut char_buf = [0u8; 4];
+        for ch in trimmed.chars().flat_map(char::to_lowercase) {
+            writer.push_bytes(ch.encode_utf8(&mut char_buf).as_bytes());
+        }
+    }
+    writer.push_bytes(&[0xff]);
+}
+
+fn hash_opt_trimmed_upper<H: Hasher>(value: &Option<String>, state: &mut H) {
+    match trimmed_non_empty(value) {
+        Some(v) => {
+            state.write_u8(1);
+            hash_trimmed_upper(v, state);
+        }
+        None => state.write_u8(0),
+    }
+}
+
+fn hash_opt_trimmed_lower<H: Hasher>(value: &Option<String>, state: &mut H) {
+    match trimmed_non_empty(value) {
+        Some(v) => {
+            state.write_u8(1);
+            hash_trimmed_lower(v, state);
+        }
+        None => state.write_u8(0),
+    }
+}
+
 fn normalize_upper(value: &str) -> String {
     value.trim().to_uppercase()
 }
@@ -177,10 +323,6 @@ fn normalize_opt_name(value: &Option<String>) -> Option<String> {
         .as_deref()
         .map(normalize_name)
         .filter(|v| !v.is_empty())
-}
-
-fn normalize_name_for_key(value: &str) -> String {
-    value.trim().to_lowercase()
 }
 
 fn normalize_opt_upper(value: &Option<String>) -> Option<String> {
@@ -203,7 +345,7 @@ impl PartialEq for Asset {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Asset::Currency { iso_code: a }, Asset::Currency { iso_code: b }) => {
-                normalize_currency_code(a) == normalize_currency_code(b)
+                eq_trimmed_upper(currency_code_str(a), currency_code_str(b))
             }
             (
                 Asset::ManualValue {
@@ -215,8 +357,11 @@ impl PartialEq for Asset {
                     currency: currency_b,
                 },
             ) => {
-                normalize_name_for_key(name_a) == normalize_name_for_key(name_b)
-                    && normalize_currency_code(currency_a) == normalize_currency_code(currency_b)
+                eq_trimmed_lower(name_a, name_b)
+                    && eq_trimmed_upper(
+                        currency_code_str(currency_a),
+                        currency_code_str(currency_b),
+                    )
             }
             (
                 Asset::Equity {
@@ -227,10 +372,7 @@ impl PartialEq for Asset {
                     ticker: b,
                     exchange: ex_b,
                 },
-            ) => {
-                normalize_upper(a) == normalize_upper(b)
-                    && normalize_opt_upper(ex_a) == normalize_opt_upper(ex_b)
-            }
+            ) => eq_trimmed_upper(a, b) && eq_opt_trimmed_upper(ex_a, ex_b),
             (
                 Asset::Crypto {
                     symbol: a,
@@ -240,10 +382,7 @@ impl PartialEq for Asset {
                     symbol: b,
                     network: net_b,
                 },
-            ) => {
-                normalize_upper(a) == normalize_upper(b)
-                    && normalize_opt_lower(net_a) == normalize_opt_lower(net_b)
-            }
+            ) => eq_trimmed_upper(a, b) && eq_opt_trimmed_lower(net_a, net_b),
             (
                 Asset::Kalshi {
                     ticker: a,
@@ -255,7 +394,7 @@ impl PartialEq for Asset {
                     side: side_b,
                     ..
                 },
-            ) => normalize_upper(a) == normalize_upper(b) && side_a == side_b,
+            ) => side_a == side_b && eq_trimmed_upper(a, b),
             (
                 Asset::PolymarketUs {
                     slug: a,
@@ -267,7 +406,7 @@ impl PartialEq for Asset {
                     side: side_b,
                     ..
                 },
-            ) => normalize_lower(a) == normalize_lower(b) && side_a == side_b,
+            ) => side_a == side_b && eq_trimmed_lower(a, b),
             _ => false,
         }
     }
@@ -279,32 +418,32 @@ impl Hash for Asset {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             Asset::Currency { iso_code } => {
-                "currency".hash(state);
-                normalize_currency_code(iso_code).hash(state);
+                state.write_u8(0);
+                hash_trimmed_upper(currency_code_str(iso_code), state);
             }
             Asset::ManualValue { name, currency } => {
-                "manual_value".hash(state);
-                normalize_name_for_key(name).hash(state);
-                normalize_currency_code(currency).hash(state);
+                state.write_u8(1);
+                hash_trimmed_lower(name, state);
+                hash_trimmed_upper(currency_code_str(currency), state);
             }
             Asset::Equity { ticker, exchange } => {
-                "equity".hash(state);
-                normalize_upper(ticker).hash(state);
-                normalize_opt_upper(exchange).hash(state);
+                state.write_u8(2);
+                hash_trimmed_upper(ticker, state);
+                hash_opt_trimmed_upper(exchange, state);
             }
             Asset::Crypto { symbol, network } => {
-                "crypto".hash(state);
-                normalize_upper(symbol).hash(state);
-                normalize_opt_lower(network).hash(state);
+                state.write_u8(3);
+                hash_trimmed_upper(symbol, state);
+                hash_opt_trimmed_lower(network, state);
             }
             Asset::Kalshi { ticker, side, .. } => {
-                "kalshi".hash(state);
-                normalize_upper(ticker).hash(state);
+                state.write_u8(4);
+                hash_trimmed_upper(ticker, state);
                 side.hash(state);
             }
             Asset::PolymarketUs { slug, side, .. } => {
-                "polymarket_us".hash(state);
-                normalize_lower(slug).hash(state);
+                state.write_u8(5);
+                hash_trimmed_lower(slug, state);
                 side.hash(state);
             }
         }
