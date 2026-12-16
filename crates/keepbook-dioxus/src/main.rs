@@ -128,7 +128,7 @@ const API_BASE: &str = match option_env!("KEEPBOOK_API_BASE") {
     None => "http://127.0.0.1:8799",
 };
 const DEFAULT_RANGE_PRESET: RangePreset = RangePreset::OneYear;
-const DEFAULT_SAMPLING_GRANULARITY: SamplingGranularity = SamplingGranularity::Weekly;
+const DEFAULT_SAMPLING_GRANULARITY: SamplingGranularity = SamplingGranularity::Auto;
 const DEFAULT_SPENDING_RANGE_PRESET: RangePreset = RangePreset::OneYear;
 const DEFAULT_SPENDING_BUCKET: SpendingBucket = SpendingBucket::Monthly;
 

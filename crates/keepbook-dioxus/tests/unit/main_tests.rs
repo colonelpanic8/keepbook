@@ -333,7 +333,7 @@ fn short_range_presets_use_expected_start_dates() {
 }
 
 #[test]
-fn default_graph_query_requests_one_year_weekly_history() {
+fn default_graph_query_requests_one_year_auto_history() {
     assert_eq!(
         history_query_string(
             DEFAULT_RANGE_PRESET,

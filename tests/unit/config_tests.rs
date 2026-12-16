@@ -369,7 +369,7 @@ fn test_default_history_config() {
     assert_eq!(config.history.change_points_granularity, "none");
     assert!(config.history.include_prices);
     assert_eq!(config.history.graph_range, "1y");
-    assert_eq!(config.history.graph_granularity, "weekly");
+    assert_eq!(config.history.graph_granularity, "auto");
 }
 
 #[test]

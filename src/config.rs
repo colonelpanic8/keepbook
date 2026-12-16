@@ -705,7 +705,7 @@ pub const DEFAULT_HISTORY_PORTFOLIO_GRANULARITY: &str = "daily";
 pub const DEFAULT_HISTORY_CHANGE_POINTS_GRANULARITY: &str = "none";
 pub const DEFAULT_HISTORY_INCLUDE_PRICES: bool = true;
 pub const DEFAULT_HISTORY_GRAPH_RANGE: &str = "1y";
-pub const DEFAULT_HISTORY_GRAPH_GRANULARITY: &str = "weekly";
+pub const DEFAULT_HISTORY_GRAPH_GRANULARITY: &str = "auto";
 
 pub fn default_history_portfolio_granularity() -> String {
     DEFAULT_HISTORY_PORTFOLIO_GRANULARITY.to_string()
