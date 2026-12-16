@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "keepbook"
-version = "0.21.3"
+version = "0.21.4"
 dependencies = [
  "age",
  "anyhow",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "keepbook-dioxus"
-version = "0.21.3"
+version = "0.21.4"
 dependencies = [
  "chrono",
  "dioxus",

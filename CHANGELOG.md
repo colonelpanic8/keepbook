@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.21.4 - 2026-12-16
+
+### Changed
+
+- Net worth and account charts default to automatic sampling, which picks
+  daily, weekly, or monthly points from the selected range. Set
+  `history.graph_granularity` to keep a fixed granularity.
+
 ## 0.21.3 - 2026-12-14
 
 ### Changed

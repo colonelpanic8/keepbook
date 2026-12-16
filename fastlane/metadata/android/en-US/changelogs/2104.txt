@@ -1,0 +1,1 @@
+* Changed: Net worth and account charts default to automatic sampling, which picks daily, weekly, or monthly points from the selected range. Set `history.graph_granularity` to keep a fixed granularity.
